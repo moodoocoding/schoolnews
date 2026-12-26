@@ -17,7 +17,8 @@
 | 12월 12~13일 | [PRD 2.0](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/v2/PRD.md)에서 기존 공개·발행 기능은 유지하고 원문 확보와 주제 선정을 개편했습니다. 검색 결과는 후보 발견에만 쓰고, [사건 근거와 배경 자료](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/adr/0001-separate-event-evidence-and-context.md), [사실 검증과 편집 점수](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/adr/0003-separate-evidence-from-editorial-ranking.md)를 구분했습니다. |
 | 12월 26일 · 화면 | 10개 시안 중 5번을 선택해 메인·상세·이전 기록을 삽화 없는 한 열로 바꿨습니다. 화면 너비 4종에서 5개 화면의 키보드 이동, 가로 넘침, 자동 접근성 검사를 마쳤습니다. [화면 변경 7b06b5d](https://github.com/moodoocoding/schoolnews/commit/7b06b5dd444aac943c1c2aee2dd90c388cea53e3) |
 | 12월 26일 · 작성 | Gemini 시간 초과에 대응해 비공개 요청에 스트리밍과 120초 제한을 적용하고 중간 원고를 보존했습니다. [12월 자료로 만든 수동 시험 초안](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/v2/verification.md#국내-원문과-실제-gemini-시험)과 [9월 자료로 자동 작성한 비교 원고](#지난-한-주의-비공개-작성-실험)를 별도 실적으로 기록했습니다. [편집 기능 변경 abf2c8e](https://github.com/moodoocoding/schoolnews/commit/abf2c8eac822ec13f39182f96a133c745e864fb1) |
-| 12월 27일 · 화면 배포 | 기존 운영 코드에 5번 매거진 화면만 통합했습니다. [메인](https://schoolnews-neon.vercel.app/)·기사 상세·[이전 기록](https://schoolnews-neon.vercel.app/archive)에서 삽화 대신 날짜·제목·요약을 한 열로 보여 줍니다. |
+| 12월 27일 · 화면 배포 | [5번 매거진 화면](https://github.com/moodoocoding/schoolnews/commit/ad21a5cb954a30ffa1d96aa3b3acba3216d825ab)을 운영 사이트에 배포했습니다. [메인](https://schoolnews-neon.vercel.app/)·기사 상세에서 375·768·1440px 모두 가로 넘침이 없었고, 본문과 목록·[이전 기록](https://schoolnews-neon.vercel.app/archive) 사이의 이동을 확인했습니다. |
+| 12월 27일 · 검증 | 테스트용 원문의 만료일이 9월 11일로 고정되어 발생한 실패 34건을 해결했습니다. 실제 원문은 여전히 기한이 끝나는 순간부터 차단합니다. |
 
 ### 9월 첫 주 자동 작성에서 확인한 점
 
@@ -29,7 +30,9 @@
 
 ## 현재 상태
 
-**2026-12-26 · 국내 원문 2건으로 실제 Gemini 비공개 초안 1편과 별도 편집본을 만들었습니다. 9월 주간 실험은 별도 비교 원고 1편입니다. 운영 심사를 통과한 자동 원고는 0편입니다.**
+**2026-12-27 · 5번 매거진 화면을 운영 사이트에 배포했습니다. 전체 테스트 593건, 린트, 타입 검사와 빌드가 통과했습니다.**
+
+- **비공개 작성 실험(12월 26일)**: 국내 원문 2건으로 실제 Gemini 비공개 초안 1편과 별도 편집본을 만들었습니다. 9월 주간 실험은 별도 비교 원고 1편입니다. 운영 심사를 통과한 자동 원고는 0편입니다.
 
 - **2026-12-27 · 화면**: 운영 브랜치 `main`에 [5번 매거진 지면](#웹사이트-경험)을 반영했습니다. 기존 공개 글과 URL을 유지하고 DB·Cron·자동 발행·환경 변수는 변경하지 않았습니다.
 - 새 수집·편집 기능은 [개발 브랜치](https://github.com/moodoocoding/schoolnews/tree/codex/editorial-weekly)에만 있습니다. 새 수집 코드가 사용하는 [기존 기사 ID 조회 함수](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/supabase/migrations/202612130034_existing_article_ids.sql)는 운영 DB에 적용하기 전입니다.
@@ -72,6 +75,7 @@
 | 2026-12-26 | DOC-LOG-01 | 최민재(루트) | 최민재 | 8~12월 개발 작업일지와 9월 실험 판정, GitHub 반영 범위와 후속 조건 기록 | `README.md` | Git 이력·실험 보고서·문서 링크 대조 | 편집 기준 보완과 독립 원문 확보 |
 | 2026-12-27 | DOC-SPLIT-01 | 최민재(루트) | 최민재 | README를 서비스 이용 안내로 정리하고 개발일지·기술 문서·검증·후속 과제를 worklog.md로 이동. 기존 기록의 파일명은 당시 기준으로 보존 | `README.md`, `worklog.md`, `AGENTS.md`, `coder/05_*.md`, `coder/06_*.md`, 개발 브랜치의 `docs/agents`·`docs/v2` 참조 | 이전 변경 기록 116건 대조, 링크·표 형식·문서 전용 변경 확인 | 이후 개발 기록은 worklog.md에 추가 |
 | 2026-12-27 | MAG-05-PROD | 최민재(루트) | 최민재·정도현 | `b67e645`에 화면 커밋 `7b06b5d`만 통합. 한 열 목록·상세·이전 기록과 자체 호스팅 폰트 적용. 편집 엔진·DB·Cron 제외 | `src/{app,components,styles}`, `public/fonts`, `package*.json`, `tests/ui`, `worklog.md` | 독립 검토·린트·타입 검사·빌드·UI 16건 통과. 전체 592건 중 558건 통과, 실패 34건은 기존 main과 동일. 별도 복사본에서 테스트 원문 기한만 갱신하면 592건 통과 | 9월 11일에 만료된 테스트 자료 수정은 배포에서 제외 |
+| 2026-12-27 | MAG-05-TEST | 최민재(루트) | 박서연·정도현·최민재 | 테스트 원문에 모듈 실행 시점부터 30일의 보존 기간을 부여해 재시도 때도 동일한 요청 지문을 유지. 만료 1ms 전 허용·만료 시각 차단 검사 추가. 비공개 원고와 로컬 Vercel 설정을 Git에서 제외하고 운영 화면 검증 결과 기록 | `tests/fixtures/content/quality.ts`, `tests/content/generation.test.ts`, `.gitignore`, `worklog.md` | 독립 검토·린트·타입 검사·빌드·107개 파일 593건 통과, 기존 실패 파일 4개 45건 별도 통과, Git 제외 경로 확인 | 운영 원문 보존 정책·DB·Cron 변경 없음 |
 
 ### 2026년 8월
 
@@ -361,7 +365,7 @@ MVP에는 Redis, 별도 작업 큐, 벡터 데이터베이스, Elasticsearch와 
 - 공개 저장소는 `published` 상태의 활성 리비전만 반환합니다.
 - 목록은 `publishedAt DESC, id DESC`로 정렬하고 한 페이지에 12건을 제공합니다.
 - `더 오래된 글`은 불투명 커서를 사용하는 같은 목록의 다음 페이지입니다. `이전 기록`은 개편 전 원고를 따로 보존한 아카이브입니다.
-- 상세 본문은 최대 680px, 17~18px 글자, 1.85배 행간으로 표시합니다. 네 영역을 유지하면서 요약과 본문 소제목은 화면 낭독기에만 제공하고, 각주를 선택하면 해당 출처로 이동해 강조합니다.
+- 상세 본문의 글자 크기와 행간은 [웹사이트 경험](#웹사이트-경험)을 따릅니다. 네 영역을 유지하면서 요약과 본문 소제목은 화면 낭독기에만 제공하고, 각주를 선택하면 해당 출처로 이동해 강조합니다.
 - 당일 발행이 보류돼도 공개 배너나 빈 카드를 만들지 않고 기존 최신 글의 실제 날짜를 그대로 보여줍니다.
 - 현재는 한국어 제목·설명과 본문 바로가기를 제공합니다. 별도의 사이트맵·구조화 데이터·공통 OG 이미지는 이번 검증 범위에 포함하지 않았습니다.
 

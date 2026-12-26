@@ -16,6 +16,10 @@
 !.env.example
 
 # local files
+/.private-editorial/
+/docs/v2/examples.md
+/docs/v2/visit-reservation-draft.md
+/.vercel/
 .DS_Store
 *.log
 /.firebase

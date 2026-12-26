@@ -1,6 +1,6 @@
 import { APICallError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 
 import { modelCallAuditSchema } from "../../src/contracts";
@@ -191,6 +191,22 @@ describe("generated post full-text prompt v7", () => {
         articleDocuments: validArticleDocuments(),
       }),
     ).toThrow("전체 길이 한도");
+  });
+
+  it("원문 보존 기한 1ms 전까지 허용하고 만료 시각부터 차단한다", () => {
+    const { purpose, articleDocuments, evidenceItems } = generationRequest();
+    const expiresAt = Date.parse(articleDocuments[0].retentionExpiresAt);
+    const build = () =>
+      buildGeneratedPostPrompt({ purpose, articleDocuments, evidenceItems });
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(expiresAt - 1);
+      expect(build).not.toThrow();
+      clock.mockReturnValue(expiresAt);
+      expect(build).toThrow("보존 기한이 지난 기사 문서");
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("원문 부재·불일치·과대 입력을 모델 호출 전에 차단한다", () => {
