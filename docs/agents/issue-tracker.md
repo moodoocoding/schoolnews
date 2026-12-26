@@ -1,6 +1,6 @@
 # Issue tracker: GitHub
 
-개발 과제와 작업 명세는 [moodoocoding/schoolnews의 GitHub Issues](https://github.com/moodoocoding/schoolnews/issues)에서 관리한다. 스킬이 작업 등록을 요청하면 이슈를 생성하고, 관련 티켓을 요청하면 이슈와 댓글을 읽는다. 통합한 변경의 이유와 검증 결과는 [README](../../README.md)에 남긴다.
+개발 과제와 작업 명세는 [moodoocoding/schoolnews의 GitHub Issues](https://github.com/moodoocoding/schoolnews/issues)에서 관리한다. 스킬이 작업 등록을 요청하면 이슈를 생성하고, 관련 티켓을 요청하면 이슈와 댓글을 읽는다. 통합한 변경의 이유와 검증 결과는 [개발 작업일지](../../worklog.md)에 남긴다.
 
 ## 대상과 작업 절차
 
