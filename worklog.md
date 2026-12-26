@@ -2,7 +2,7 @@
 
 [서비스 안내](README.md) · [작업일지](#개발-작업일지) · [현재 상태](#현재-상태) · [변경 기록](#변경-기록) · [기술 구성](#확정된-기술-구성) · [로컬 실행](#로컬-실행) · [개발 계획](#개발-계획)
 
-> **2026년 12월 26일 기준** · 이 문서는 운영 이력과 개발 브랜치의 실험을 함께 기록합니다. 12월의 편집 기능과 화면은 [개발 버전](https://github.com/moodoocoding/schoolnews/tree/abf2c8eac822ec13f39182f96a133c745e864fb1) 기준입니다. 해당 기능의 실행 명령과 검증 결과를 운영 배포 상태로 해석하지 마세요.
+> **2026년 12월 27일 기준** · 12월 변경 중 `main`에 반영한 서비스 기능은 5번 매거진 화면뿐입니다. 새 수집·편집 기능과 비공개 원고 실험은 [개발 버전](https://github.com/moodoocoding/schoolnews/tree/abf2c8eac822ec13f39182f96a133c745e864fb1) 기준입니다.
 
 ## 개발 작업일지
 
@@ -17,6 +17,7 @@
 | 12월 12~13일 | [PRD 2.0](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/v2/PRD.md)에서 기존 공개·발행 기능은 유지하고 원문 확보와 주제 선정을 개편했습니다. 검색 결과는 후보 발견에만 쓰고, [사건 근거와 배경 자료](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/adr/0001-separate-event-evidence-and-context.md), [사실 검증과 편집 점수](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/adr/0003-separate-evidence-from-editorial-ranking.md)를 구분했습니다. |
 | 12월 26일 · 화면 | 10개 시안 중 5번을 선택해 메인·상세·이전 기록을 삽화 없는 한 열로 바꿨습니다. 화면 너비 4종에서 5개 화면의 키보드 이동, 가로 넘침, 자동 접근성 검사를 마쳤습니다. [화면 변경 7b06b5d](https://github.com/moodoocoding/schoolnews/commit/7b06b5dd444aac943c1c2aee2dd90c388cea53e3) |
 | 12월 26일 · 작성 | Gemini 시간 초과에 대응해 비공개 요청에 스트리밍과 120초 제한을 적용하고 중간 원고를 보존했습니다. [12월 자료로 만든 수동 시험 초안](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/v2/verification.md#국내-원문과-실제-gemini-시험)과 [9월 자료로 자동 작성한 비교 원고](#지난-한-주의-비공개-작성-실험)를 별도 실적으로 기록했습니다. [편집 기능 변경 abf2c8e](https://github.com/moodoocoding/schoolnews/commit/abf2c8eac822ec13f39182f96a133c745e864fb1) |
+| 12월 27일 · 화면 배포 | 기존 운영 코드에 5번 매거진 화면만 통합했습니다. [메인](https://schoolnews-neon.vercel.app/)·기사 상세·[이전 기록](https://schoolnews-neon.vercel.app/archive)에서 삽화 대신 날짜·제목·요약을 한 열로 보여 줍니다. |
 
 ### 9월 첫 주 자동 작성에서 확인한 점
 
@@ -30,8 +31,8 @@
 
 **2026-12-26 · 국내 원문 2건으로 실제 Gemini 비공개 초안 1편과 별도 편집본을 만들었습니다. 9월 주간 실험은 별도 비교 원고 1편입니다. 운영 심사를 통과한 자동 원고는 0편입니다.**
 
-- [GitHub 개발 브랜치](https://github.com/moodoocoding/schoolnews/tree/codex/editorial-weekly)에 화면과 편집 기능을 푸시했습니다. `main` 병합, 운영 DB 변경, Vercel 프로덕션 배포는 하지 않았습니다. 새 수집 코드가 사용하는 [기존 기사 ID 조회 함수](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/supabase/migrations/202612130034_existing_article_ids.sql)는 운영 DB에 적용하기 전입니다.
-- 5번 매거진 지면을 개발본에 적용했습니다. [웹사이트 경험](#웹사이트-경험)을 참고하세요. 운영 사이트는 미변경입니다.
+- **2026-12-27 · 화면**: 운영 브랜치 `main`에 [5번 매거진 지면](#웹사이트-경험)을 반영했습니다. 기존 공개 글과 URL을 유지하고 DB·Cron·자동 발행·환경 변수는 변경하지 않았습니다.
+- 새 수집·편집 기능은 [개발 브랜치](https://github.com/moodoocoding/schoolnews/tree/codex/editorial-weekly)에만 있습니다. 새 수집 코드가 사용하는 [기존 기사 ID 조회 함수](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/supabase/migrations/202612130034_existing_article_ids.sql)는 운영 DB에 적용하기 전입니다.
 - **9월 주간 특집 실험**: 국내 원문의 2026년 9월 발행일을 기준으로 주당 최대 한 편(월 최대 4~5편)을 검토합니다. [주간 특집](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/GLOSSARY.md)은 해당 주에 알려진 사실만 사용하고 실제 공개일을 표시합니다. 저장된 발행일이 9월인 발견 기록 2,697건은 원문 확보 건수가 아닙니다. [첫 주 실험](#지난-한-주의-비공개-작성-실험)에서 후보 전문 5건을 확보했습니다. 실제 비교 원고 1편은 비공개입니다. 다음 과제는 디지털 기술과의 연결, 논리·가독성, 원문의 당시 판본과 같은 사건을 확인하는 독립 원문 2~4건의 검증입니다. 실시간 평가일이나 수집 시각을 과거로 바꾸지 않습니다.
 
 - 개발 과제는 [GitHub Issues](https://github.com/moodoocoding/schoolnews/issues)에서 추적합니다. [기본 분류 라벨 5개](https://github.com/moodoocoding/schoolnews/blob/abf2c8eac822ec13f39182f96a133c745e864fb1/docs/agents/triage-labels.md)를 사용할 수 있습니다.
@@ -70,6 +71,7 @@
 | 2026-12-26 | GIT-WEEK-01 | 최민재(루트) | 최민재 | 화면과 비공개 편집 기능을 두 커밋으로 분리해 GitHub `codex/editorial-weekly`에 푸시. 비밀정보·비공개 원고·일회성 예외 제외 | `4139ebb..abf2c8e` 기준 115개 파일 | 119개 파일 954개 테스트, 린트·타입 검사·Git 반영 파일만 사용한 격리 빌드 통과 | 운영 DB 함수 적용과 main 병합·배포는 별도 |
 | 2026-12-26 | DOC-LOG-01 | 최민재(루트) | 최민재 | 8~12월 개발 작업일지와 9월 실험 판정, GitHub 반영 범위와 후속 조건 기록 | `README.md` | Git 이력·실험 보고서·문서 링크 대조 | 편집 기준 보완과 독립 원문 확보 |
 | 2026-12-27 | DOC-SPLIT-01 | 최민재(루트) | 최민재 | README를 서비스 이용 안내로 정리하고 개발일지·기술 문서·검증·후속 과제를 worklog.md로 이동. 기존 기록의 파일명은 당시 기준으로 보존 | `README.md`, `worklog.md`, `AGENTS.md`, `coder/05_*.md`, `coder/06_*.md`, 개발 브랜치의 `docs/agents`·`docs/v2` 참조 | 이전 변경 기록 116건 대조, 링크·표 형식·문서 전용 변경 확인 | 이후 개발 기록은 worklog.md에 추가 |
+| 2026-12-27 | MAG-05-PROD | 최민재(루트) | 최민재·정도현 | `b67e645`에 화면 커밋 `7b06b5d`만 통합. 한 열 목록·상세·이전 기록과 자체 호스팅 폰트 적용. 편집 엔진·DB·Cron 제외 | `src/{app,components,styles}`, `public/fonts`, `package*.json`, `tests/ui`, `worklog.md` | 독립 검토·린트·타입 검사·빌드·UI 16건 통과. 전체 592건 중 558건 통과, 실패 34건은 기존 main과 동일. 별도 복사본에서 테스트 원문 기한만 갱신하면 592건 통과 | 9월 11일에 만료된 테스트 자료 수정은 배포에서 제외 |
 
 ### 2026년 8월
 

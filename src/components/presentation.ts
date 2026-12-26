@@ -1,41 +1,6 @@
-import type { CSSProperties } from "react";
-
-type PatternProperties = CSSProperties & {
-  "--pattern-hue": string;
-  "--pattern-hue-alt": string;
-  "--pattern-angle": string;
-  "--pattern-line-angle": string;
-  "--pattern-x": string;
-  "--pattern-y": string;
-};
-
-function stableHash(value: string): number {
-  let hash = 2_166_136_261;
-
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16_777_619);
-  }
-
-  return hash >>> 0;
-}
-
-export function getPatternProperties(seed: string): PatternProperties {
-  const hash = stableHash(seed);
-  const hue = hash % 360;
-  const hueAlt = (hue + 62 + ((hash >>> 8) % 80)) % 360;
-  const angle = 18 + ((hash >>> 16) % 145);
-  const x = 22 + ((hash >>> 5) % 57);
-  const y = 18 + ((hash >>> 12) % 61);
-
-  return {
-    "--pattern-hue": `${hue}`,
-    "--pattern-hue-alt": `${hueAlt}`,
-    "--pattern-angle": `${angle}deg`,
-    "--pattern-line-angle": `${Math.round(angle * -0.32)}deg`,
-    "--pattern-x": `${x}%`,
-    "--pattern-y": `${y}%`,
-  };
+/** Keep short bound nouns with the preceding word, without changing stored titles. */
+export function formatHeadline(title: string): string {
+  return title.replace(/([가-힣]) (?=(?:데|수)(?:\s|$))/gu, "$1\u00a0");
 }
 
 export function formatPublicationDate(publicationDateKst: string): string {
