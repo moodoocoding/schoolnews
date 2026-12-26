@@ -1,6 +1,6 @@
 import { APICallError } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 
 import { modelCallAuditSchema } from "../../src/contracts";
@@ -62,7 +62,32 @@ function errorCode(error: unknown): string | undefined {
   return error instanceof GenerationProviderError ? error.code : undefined;
 }
 
-describe("generated post full-text prompt v7", () => {
+describe("generated post full-text prompt", () => {
+  it("전각과 보이지 않는 문자가 섞인 연락처만 지우고 주변 표기와 ID는 보존한다", () => {
+    const input = generationRequest();
+    const article = input.articleDocuments[0];
+    const evidence = input.evidenceItems[0];
+    const prefix = "① ＡＩ 수업 👩‍🏫 (３학년) 문의: ";
+    const contacts = "ｃｏｎ\u200btact＠ｅｘａｍｐｌｅ．ｃｏｍ, ０１\u2060０－１２３４－５６７８";
+    article.documentId = "document-010-1234-5678";
+    evidence.passage = article.contentText = prefix + contacts + "。";
+    article.contentHash = createHash("sha256").update(article.contentText).digest("hex");
+
+    const prompt = buildGeneratedPostPrompt(input);
+    const safe = prefix + "[이메일 제거], [전화번호 제거]。";
+    expect(prompt.includes(`"contentText":"${safe}"`)).toBe(true);
+    expect(prompt.includes(`"passageAnchor":"${safe}"`)).toBe(true);
+    expect(prompt.includes(`"documentId":"${article.documentId}"`)).toBe(true);
+    expect(article.contentText === prefix + contacts + "。").toBe(true);
+  });
+
+  it("숨은 문자 다음 숫자가 정규화 시 붙어도 기존에 가리던 연락처를 노출하지 않는다", () => {
+    const input = generationRequest();
+    input.evidenceItems[0].passage = "문의 010-1234-5678\u200b1번, ｓｃｈｏｏｌ＠ｅｘａｍｐｌｅ．ｃｏｍ";
+    const prompt = buildGeneratedPostPrompt(input);
+    expect(prompt.includes("문의 [전화번호 제거]\u200b1번, [이메일 제거]")).toBe(true);
+  });
+
   it("프롬프트 인젝션 문구를 명령이 아닌 근거 JSON 데이터로만 직렬화한다", () => {
     const evidenceItems = validEvidenceItems();
     const articleDocuments = validArticleDocuments();
@@ -193,6 +218,22 @@ describe("generated post full-text prompt v7", () => {
     ).toThrow("전체 길이 한도");
   });
 
+  it("원문 보존 기한 1ms 전까지 허용하고 만료 시각부터 차단한다", () => {
+    const { purpose, articleDocuments, evidenceItems } = generationRequest();
+    const expiresAt = Date.parse(articleDocuments[0].retentionExpiresAt);
+    const build = () =>
+      buildGeneratedPostPrompt({ purpose, articleDocuments, evidenceItems });
+    const clock = vi.spyOn(Date, "now");
+    try {
+      clock.mockReturnValue(expiresAt - 1);
+      expect(build).not.toThrow();
+      clock.mockReturnValue(expiresAt);
+      expect(build).toThrow("보존 기한이 지난 기사 문서");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("원문 부재·불일치·과대 입력을 모델 호출 전에 차단한다", () => {
     const evidenceItems = validEvidenceItems();
     expect(() =>
@@ -286,7 +327,13 @@ describe("AiSdkGeneratedPostProvider", () => {
       createCallId: () => "call-1",
     });
 
-    const result = await provider.generate(generationRequest());
+    const editorialBrief = {
+      newFact: "학생 발달 단계에 따른 AI 활용 안내가 나왔다.",
+      benefit: "빠르게 결과를 확인할 수 있다.",
+      tradeoff: "출처를 살필 기회가 줄 수 있다.",
+      question: "어떤 순간에 학생이 직접 출처를 대조해야 할까요?",
+    };
+    const result = await provider.generate({ ...generationRequest(), editorialBrief });
 
     expect(result.post).toEqual(validGeneratedPost());
     expect(modelCallAuditSchema.parse(result.audit)).toEqual(result.audit);
@@ -311,6 +358,7 @@ describe("AiSdkGeneratedPostProvider", () => {
     expect(JSON.stringify(userPrompt)).toContain(
       validArticleDocuments()[0]?.contentText ?? "",
     );
+    expect(JSON.stringify(userPrompt)).toContain(editorialBrief.question);
   });
 
   it("기사 원문이 없으면 AI SDK를 호출하지 않는다", async () => {

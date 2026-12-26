@@ -8,6 +8,7 @@ import type {
   SupabaseArticleFullTextRpcName,
   SupabaseArticleFullTextRpcResult,
 } from "../../repositories/supabase-article-full-text.repository";
+import { readRpc, rpcFailure } from "./read-rpc";
 
 const configSchema = z
   .object({
@@ -38,15 +39,19 @@ export function createSupabaseArticleFullTextRpcDataSource(input: {
       functionName: SupabaseArticleFullTextRpcName,
       parameters: Readonly<Record<string, unknown>>,
     ): Promise<SupabaseArticleFullTextRpcResult> {
+      if (functionName === "get_selected_article_full_texts") {
+        return readRpc(
+          (signal) => client.rpc(functionName, parameters).abortSignal(signal),
+          15_000,
+          "STATE_AMBIGUOUS",
+        );
+      }
       const signal = AbortSignal.timeout(15_000);
       try {
         const result = await client.rpc(functionName, parameters).abortSignal(signal);
-        return {
-          data: result.data,
-          error: result.error
-            ? { code: result.error.code, message: result.error.message }
-            : null,
-        };
+        return result.error
+          ? rpcFailure(result, "STATE_AMBIGUOUS")
+          : { data: result.data, error: null };
       } catch {
         return { data: null, error: { code: "STATE_AMBIGUOUS" } };
       }

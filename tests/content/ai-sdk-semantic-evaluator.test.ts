@@ -53,6 +53,25 @@ function semanticRequest() {
 }
 
 describe("AiSdkSemanticEvaluator", () => {
+  it("의미 평가도 검색 요약과 원고·편집 방향의 학생 식별 정보를 전송하지 않는다", async () => {
+    const model = new MockLanguageModelV4();
+    const evaluator = new AiSdkSemanticEvaluator({
+      model, providerId: "google-gemini", modelId: "gemini-test",
+    });
+    const summary = semanticRequest();
+    summary.articleDocuments[1].documentKind = "licensed_api_summary";
+    const draft = semanticRequest();
+    const identity = "가상중학교 1학년 홍길동 학생";
+    draft.post.title = identity;
+    const editorialBrief = {
+      newFact: "AI 활용 지침이 나왔다.", benefit: "속도", tradeoff: "정확성", question: identity,
+    };
+    for (const input of [summary, draft, { ...semanticRequest(), editorialBrief }]) {
+      await expect(evaluator.evaluate(input)).rejects.toThrow();
+    }
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
   it("스키마 부적합 응답의 사용량을 감사에 남겨 ledger finalize를 가능하게 한다", async () => {
     const model = new MockLanguageModelV4({
       provider: "google-gemini",

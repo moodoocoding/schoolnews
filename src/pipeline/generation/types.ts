@@ -6,12 +6,14 @@ import type {
   ModelCallAudit,
   ModelUsage,
 } from "../../contracts";
+import type { EditorialBrief } from "../../contracts/editorial";
 
 export interface GeneratedPostGenerationRequest {
   attemptNumber: 1 | 2;
   purpose: GenerationPurpose;
   evidenceItems: readonly EvidenceItem[];
   articleDocuments?: readonly ArticleModelDocument[];
+  editorialBrief?: EditorialBrief;
   revisionReasons?: readonly string[] | null;
   timeoutMs: number;
   maxOutputTokens: number;

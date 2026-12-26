@@ -394,6 +394,7 @@ export function createMemoryDailyStages(
         evidenceItems: collected.artifact.value.evidenceItems,
       });
       const selected = selectDailyTopic({
+        runDate: context.runDate,
         articles: editorialMaterials.articles,
         evidenceItems: editorialMaterials.evidenceItems,
         sources,

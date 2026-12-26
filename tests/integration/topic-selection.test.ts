@@ -64,6 +64,14 @@ function materials(sources: readonly SourceRegistryEntry[]) {
 }
 
 describe("M5 결정론적 오늘의 주제 선정", () => {
+  it("같은 기사도 날짜가 바뀐 재평가에서는 저장할 수 있는 별도 선택 ID를 쓴다", () => {
+    const base = materials([primarySource, independentSource]);
+    const id = (runDate: string) => selectDailyTopic({ ...base, runDate }).candidate?.topicId;
+    expect(id("2026-08-14")).toBe(id("2026-08-14"));
+    expect(id("2026-08-15")).not.toBe(id("2026-08-14"));
+    base.evidenceItems[1].locator = "뉴스 검색 API 요약";
+    expect(id("2026-08-14")).toBeUndefined();
+  });
   it("즉시 모드는 기본 적격 후보라도 높은 82점 기준 전에는 보류한다", () => {
     const base = materials([primarySource, independentSource]);
     const deadline = selectDailyTopic({ ...base, publicationMode: "deadline" });

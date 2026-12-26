@@ -4,16 +4,21 @@ import { createClient } from "@supabase/supabase-js";
 
 import {
   SUPABASE_EDITORIAL_MATERIALS_RPC_NAME,
+  SUPABASE_EXISTING_ARTICLE_IDS_RPC_NAME,
   type SupabaseEditorialMaterialsRpcDataSource,
 } from "../../repositories/supabase-editorial-materials.repository";
+import { readRpc } from "./read-rpc";
 
 export function createSupabaseEditorialMaterialsRpcDataSource(input: {
   projectUrl: string;
   secretKey: string;
 }): SupabaseEditorialMaterialsRpcDataSource {
-  const url = new URL(input.projectUrl);
+  const url = URL.parse(input.projectUrl);
   if (
+    !url ||
     url.protocol !== "https:" ||
+    url.username !== "" ||
+    url.password !== "" ||
     url.pathname !== "/" ||
     url.search !== "" ||
     url.hash !== "" ||
@@ -25,19 +30,15 @@ export function createSupabaseEditorialMaterialsRpcDataSource(input: {
     auth: { autoRefreshToken: false, detectSessionInUrl: false, persistSession: false },
   });
   return {
-    rpc: async (_name, parameters) => {
-      const signal = AbortSignal.timeout(10_000);
-      try {
-        const result = await client
-          .rpc(SUPABASE_EDITORIAL_MATERIALS_RPC_NAME, parameters)
-          .abortSignal(signal);
-        return {
-          data: result.data,
-          error: result.error ? { code: result.error.code } : null,
-        };
-      } catch {
-        return { data: null, error: { code: "LOOKUP_UNAVAILABLE" } };
+    rpc: async (name, parameters) => {
+      if (name !== SUPABASE_EDITORIAL_MATERIALS_RPC_NAME && name !== SUPABASE_EXISTING_ARTICLE_IDS_RPC_NAME) {
+        return { data: null, error: { code: "INVALID_INPUT" } };
       }
+      return readRpc(
+        (signal) => client.rpc(name, parameters).abortSignal(signal),
+        10_000,
+        "LOOKUP_UNAVAILABLE",
+      );
     },
   };
 }

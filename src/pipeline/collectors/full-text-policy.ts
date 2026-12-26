@@ -36,13 +36,25 @@ export const fullTextSourcePolicySchema = z
     policyReferenceUrls: z.array(z.string().url().startsWith("https://")).min(1).max(5),
     retentionDays: z.number().int().min(1).max(90),
     timeoutMs: z.number().int().min(1_000).max(30_000),
-    maxResponseBytes: z.number().int().min(16_384).max(500_000),
+    maxResponseBytes: z.number().int().min(16_384).max(600_000),
     maxTextCharacters: z.number().int().min(1_000).max(100_000),
     maxRedirects: z.number().int().min(0).max(3),
     notes: z.string().trim().min(1).max(1_000),
   })
   .strict()
   .superRefine((policy, context) => {
+    // The reviewed WordPress page includes inline styles (~530 kB of HTML).
+    // No other host receives the larger response allowance.
+    if (policy.maxResponseBytes > 500_000 && !(
+      policy.sourceId === "opennet-analysis" && policy.allowedOrigins.length === 1 &&
+      policy.allowedOrigins[0] === "https://www.opennet.or.kr"
+    )) {
+      context.addIssue({
+        code: "custom",
+        path: ["maxResponseBytes"],
+        message: "검토된 오픈넷 원문 외의 응답은 500,000바이트를 넘길 수 없습니다.",
+      });
+    }
     if (new Set(policy.allowedOrigins).size !== policy.allowedOrigins.length) {
       context.addIssue({
         code: "custom",

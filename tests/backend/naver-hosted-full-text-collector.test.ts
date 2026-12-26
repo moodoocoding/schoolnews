@@ -58,7 +58,7 @@ function longBody(): string {
   ).join("");
 }
 
-function fetchFixture(options: { robots?: string; html?: string; contentType?: string } = {}) {
+function fetchFixture(options: { robots?: string; html?: string; contentType?: string; robotsTag?: string } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input.toString());
     expect(init?.redirect).toBe("manual");
@@ -69,7 +69,10 @@ function fetchFixture(options: { robots?: string; html?: string; contentType?: s
     }
     return new Response(
       options.html ?? `<html><div id="dic_area"><div>${longBody()}</div></div></html>`,
-      { headers: { "content-type": options.contentType ?? "text/html; charset=utf-8" } },
+      { headers: {
+        "content-type": options.contentType ?? "text/html; charset=utf-8",
+        ...(options.robotsTag && { "x-robots-tag": options.robotsTag }),
+      } },
     );
   }) as unknown as typeof fetch;
 }
@@ -141,6 +144,16 @@ describe("Naver hosted 공개 기사 원문 수집", () => {
         ),
       ).rejects.toMatchObject({ code: item.code });
     }
+  });
+
+  it.each([
+    { robotsTag: "index, NOAI" },
+    { html: `<meta name="Robots" content="NoAi, follow"><div id="dic_area">${longBody()}</div>` },
+  ])("별도 이용 허가가 있어도 noai 지시를 우선한다: %#", async (options) => {
+    await expect(collectNaverHostedArticleFullText(
+      { article, hostedArticleUrl: hostedUrl, policyRegistry },
+      { fetch: fetchFixture(options), lookup: publicLookup },
+    )).rejects.toMatchObject({ code: "FULL_TEXT_NOT_ALLOWED" });
   });
 
   it("본문이 없거나 설정된 글자 상한을 넘으면 저장 후보를 만들지 않는다", async () => {

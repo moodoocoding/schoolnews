@@ -1,5 +1,12 @@
 export * from "./network-safety";
-export * from "./full-text-collector";
+export {
+  collectNaverHostedArticleFullText,
+  extractNaverHostedArticleBodyText,
+  FullTextCollectionError,
+  type CollectedArticleFullText,
+  type FullTextCollectionErrorCode,
+  type FullTextCollectorDependencies,
+} from "./full-text-collector";
 export * from "./full-text-policy";
 export * from "./koraia-news-collector";
 export * from "./naver-news-collector";

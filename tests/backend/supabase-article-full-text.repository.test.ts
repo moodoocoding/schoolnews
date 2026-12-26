@@ -10,7 +10,6 @@ import {
   type SupabaseArticleFullTextRpcResult,
 } from "../../src/repositories/supabase-article-full-text.repository";
 import { validEvidenceItems } from "../fixtures/content/quality";
-import { createNaverPublisherSources } from "../../src/pipeline/collectors";
 
 const fullText: CollectedArticleFullText = {
   articleId: "article-1",
@@ -28,6 +27,27 @@ const fullText: CollectedArticleFullText = {
     fullTextUseAllowed: true,
   },
 };
+
+function selectedPair() {
+  const evidence = validEvidenceItems()[0];
+  evidence.passageHash = createHash("sha256").update(evidence.passage).digest("hex");
+  const bodyText = "한국교육학술정보원은 " + evidence.passage + "\n" + fullText.bodyText;
+  const row = {
+    ...fullText,
+    sourceId: evidence.sourceId,
+    articleId: evidence.articleId,
+    canonicalUrl: evidence.url,
+    finalUrl: evidence.url,
+    bodyText,
+    bodySha256: createHash("sha256").update(bodyText).digest("hex"),
+    responseBytes: Buffer.byteLength(bodyText),
+    permission: {
+      ...fullText.permission,
+      policyReferenceUrls: [...fullText.permission.policyReferenceUrls],
+    },
+  };
+  return { evidence, row };
+}
 
 class FakeDataSource implements SupabaseArticleFullTextRpcDataSource {
   calls: Array<{ name: SupabaseArticleFullTextRpcName; parameters: Readonly<Record<string, unknown>> }> = [];
@@ -184,22 +204,7 @@ describe("Supabase private 기사 원문 repository", () => {
   });
 
   it("선정 근거와 원문을 정확히 1:1 결속한 모델 문서로 만든다", () => {
-    const evidence = validEvidenceItems()[0];
-    const row = {
-      articleId: evidence.articleId,
-      sourceId: evidence.sourceId,
-      canonicalUrl: evidence.url,
-      finalUrl: evidence.url,
-      bodyText: fullText.bodyText,
-      bodySha256: fullText.bodySha256,
-      responseBytes: fullText.responseBytes,
-      collectedAt: fullText.collectedAt,
-      retentionUntil: fullText.retentionUntil,
-      permission: {
-        ...fullText.permission,
-        policyReferenceUrls: [...fullText.permission.policyReferenceUrls],
-      },
-    };
+    const { evidence, row } = selectedPair();
     const documents = buildArticleModelDocuments({
       evidenceItems: [evidence],
       fullTexts: [row],
@@ -208,50 +213,50 @@ describe("Supabase private 기사 원문 repository", () => {
       documentKind: "reviewed_full_text",
       articleId: evidence.articleId,
       evidenceId: evidence.evidenceId,
-      contentHash: fullText.bodySha256,
+      contentText: row.bodyText,
+      contentHash: row.bodySha256,
       termsReviewedAt: fullText.permission.accessReviewedAt,
     });
-    expect(() =>
-      buildArticleModelDocuments({ evidenceItems: [evidence], fullTexts: [] }),
-    ).toThrow();
+    for (const fullTexts of [
+      [],
+      [{ ...row, canonicalUrl: "https://example.com/other" }],
+      [{ ...row, bodyText: row.bodyText + "변조" }],
+      [row, { ...row, articleId: "other" }],
+    ]) {
+      expect(() => buildArticleModelDocuments({ evidenceItems: [evidence], fullTexts }))
+        .toThrow("STATE_AMBIGUOUS");
+    }
+    expect(() => buildArticleModelDocuments({
+      evidenceItems: [evidence, { ...evidence, evidenceId: "other" }],
+      fullTexts: [row],
+    })).toThrow("INVALID_INPUT");
   });
 
-  it("네이버 검색 API가 제공한 요약만 별도 문서 유형으로 만든다", () => {
-    const source = createNaverPublisherSources().find(
-      (candidate) => candidate.sourceId === "naver-summary-donga",
-    )!;
-    const base = validEvidenceItems()[0];
+  it("해시만 맞는 원문 밖 구절과 해시가 다른 원문 안 구절은 모두 거부한다", () => {
+    const { evidence, row } = selectedPair();
+    for (const passage of ["다른 원문의 구절이다.", ""]) {
+      const passageHash = createHash("sha256").update(passage).digest("hex");
+      expect(() => buildArticleModelDocuments({
+        evidenceItems: [{ ...evidence, passage, passageHash }], fullTexts: [row],
+      })).toThrow("STATE_AMBIGUOUS");
+    }
+    expect(() => buildArticleModelDocuments({
+      evidenceItems: [{ ...evidence, passageHash: row.bodySha256 }], fullTexts: [row],
+    })).toThrow("STATE_AMBIGUOUS");
+  });
+
+  it("이전 네이버 검색 요약을 원문 대신 쓰거나 허용 원문과 함께 모델로 보내지 않는다", () => {
+    const pair = selectedPair();
     const evidence = {
-      ...base,
-      sourceId: source.sourceId,
-      publisherGroupId: source.publisherGroupId,
-      sourceRole: source.sourceRole,
-      sourceType: source.sourceType,
-      sourceName: source.name,
-      passage: "AI 에이전트가 사람의 판단과 개인정보 처리 방식에 변화를 만들고 있다는 내용이다.",
+      ...pair.evidence,
+      sourceId: "naver-summary-donga",
       locator: "뉴스 검색 API 요약",
     };
-    const now = new Date("2026-08-14T00:00:00.000Z");
-    const documents = buildArticleModelDocuments({
-      evidenceItems: [evidence],
-      fullTexts: [],
-      apiSummarySources: [source],
-      now,
-    });
-
-    expect(documents[0]).toMatchObject({
-      documentKind: "licensed_api_summary",
-      contentText: evidence.passage,
-      rightsBasisUrl: source.policyReferenceUrls[0],
-    });
-    expect(() =>
-      buildArticleModelDocuments({
-        evidenceItems: [{ ...evidence, locator: "RSS 요약" }],
-        fullTexts: [],
-        apiSummarySources: [source],
-        now,
-      }),
-    ).toThrow();
+    const row = { ...pair.row, sourceId: evidence.sourceId };
+    for (const fullTexts of [[], [row]]) {
+      expect(() => buildArticleModelDocuments({ evidenceItems: [evidence], fullTexts }))
+        .toThrow("STATE_AMBIGUOUS");
+    }
   });
 });
 import { createHash } from "node:crypto";

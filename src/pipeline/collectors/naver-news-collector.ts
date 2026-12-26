@@ -1,12 +1,18 @@
 import { createHash } from "node:crypto";
 
 import {
+  articleInputSchema,
+  graphemeLength,
+  isoTimestampSchema,
   sourceCollectionOutcomeSchema,
   sourceRegistryEntrySchema,
+  type ArticleInput,
   type CollectionIssue,
   type SourceCollectionOutcome,
   type SourceRegistryEntry,
 } from "../../contracts";
+import { normalizeArticleTitle } from "../normalize";
+import { stripMarkupToPlainText } from "./rss-parser";
 
 export const NAVER_NEWS_PROXY_ORIGIN = "https://k-skill-proxy.nomadamas.org";
 export const NAVER_NEWS_PROXY_PATH = "/v1/naver-news/search";
@@ -30,38 +36,40 @@ export const NAVER_NEWS_MAX_TITLE_GRAPHEMES = 180;
 export const NAVER_NEWS_QUERY_TIMEOUT_MS = 15_000;
 
 const ALLOWED_PUBLISHERS = Object.freeze({
-  "news.donga.com": { id: "donga", name: "동아일보", role: "independent" },
-  "www.donga.com": { id: "donga", name: "동아일보", role: "independent" },
-  "www.ohmynews.com": { id: "ohmynews", name: "오마이뉴스", role: "independent" },
-  "news.ebs.co.kr": { id: "ebs-news", name: "EBS 뉴스", role: "independent" },
-  "www.yna.co.kr": { id: "yonhap", name: "연합뉴스", role: "supporting" },
-  "www.hangyo.com": { id: "hangyo", name: "한국교육신문", role: "independent" },
-  "www.etnews.com": { id: "etnews", name: "전자신문", role: "independent" },
-  "zdnet.co.kr": { id: "zdnet-korea", name: "지디넷코리아", role: "independent" },
-  "www.bloter.net": { id: "bloter", name: "블로터", role: "independent" },
-  "www.hani.co.kr": { id: "hani", name: "한겨레", role: "independent" },
-  "www.khan.co.kr": { id: "khan", name: "경향신문", role: "independent" },
-  "www.seoul.co.kr": { id: "seoul-news", name: "서울신문", role: "independent" },
-  "www.chosun.com": { id: "chosun", name: "조선일보", role: "independent" },
-  "chosun.com": { id: "chosun", name: "조선일보", role: "independent" },
-  "www.newsis.com": { id: "newsis", name: "뉴시스", role: "supporting" },
+  "news.donga.com": { id: "donga", name: "동아일보" },
+  "www.donga.com": { id: "donga", name: "동아일보" },
+  "www.ohmynews.com": { id: "ohmynews", name: "오마이뉴스" },
+  "news.ebs.co.kr": { id: "ebs-news", name: "EBS 뉴스" },
+  "www.yna.co.kr": { id: "yonhap", name: "연합뉴스" },
+  "www.hangyo.com": { id: "hangyo", name: "한국교육신문" },
+  "www.etnews.com": { id: "etnews", name: "전자신문" },
+  "zdnet.co.kr": { id: "zdnet-korea", name: "지디넷코리아" },
+  "www.bloter.net": { id: "bloter", name: "블로터" },
+  "www.hani.co.kr": { id: "hani", name: "한겨레" },
+  "www.khan.co.kr": { id: "khan", name: "경향신문" },
+  "www.seoul.co.kr": { id: "seoul-news", name: "서울신문" },
+  "www.chosun.com": { id: "chosun", name: "조선일보" },
+  "chosun.com": { id: "chosun", name: "조선일보" },
+  "www.newsis.com": { id: "newsis", name: "뉴시스" },
 } as const);
 
 type PublisherHost = keyof typeof ALLOWED_PUBLISHERS;
 
 type NaverItem = Readonly<{
-  rank: number;
   title: string;
-  description: string;
   link: string;
-  original_link: string | null;
-  pub_date: string;
+  original_link: string;
   pub_date_iso: string;
-  source: "naver-openapi";
 }>;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+// Persisted source definitions are immutable. Keep publisher and article
+// identities stable without reusing the old summary adapter's source ID.
+function discoverySourceId(publisherId: string): string {
+  return `naver-discovery-v2-${publisherId}`;
 }
 
 function publisherForUrl(value: string) {
@@ -69,10 +77,13 @@ function publisherForUrl(value: string) {
   return ALLOWED_PUBLISHERS[url.hostname.toLowerCase() as PublisherHost];
 }
 
-function normalizeOriginalUrl(value: string): string | null {
+function normalizeOriginalUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !/^https:\/\//iu.test(value) || /[\s\p{Cc}\\]/u.test(value)) {
+    return null;
+  }
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:") return null;
+    if (url.username || url.password || url.port) return null;
     url.hash = "";
     return url.toString();
   } catch {
@@ -81,49 +92,18 @@ function normalizeOriginalUrl(value: string): string | null {
 }
 
 function normalizeHostedArticleUrl(value: string): string | null {
-  try {
-    const url = new URL(value);
-    if (
-      url.protocol !== "https:" ||
-      !["n.news.naver.com", "news.naver.com"].includes(
-        url.hostname.toLowerCase(),
-      )
-    ) {
-      return null;
-    }
-    url.hash = "";
-    return url.toString();
-  } catch {
+  const url = normalizeOriginalUrl(value);
+  return url && ["n.news.naver.com", "news.naver.com"].includes(new URL(url).hostname) ? url : null;
+}
+
+function cleanTitle(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 4_096) return null;
+  const title = stripMarkupToPlainText(value.normalize("NFKC"));
+  if (!title || title.length > 500 || graphemeLength(title) > NAVER_NEWS_MAX_TITLE_GRAPHEMES) {
     return null;
   }
-}
-
-function truncate(value: string, maximum: number): string {
-  const segments = Array.from(
-    new Intl.Segmenter("ko", { granularity: "grapheme" }).segment(value),
-    (segment) => segment.segment,
-  );
-  return segments.slice(0, maximum).join("").trim();
-}
-
-function clean(value: string): string {
-  return truncate(
-    value
-      .replace(/<[^>]*>/g, " ")
-      .replace(/&(?:nbsp|amp|quot|lt|gt);/gi, (reference) =>
-        ({
-          "&nbsp;": " ",
-          "&amp;": "&",
-          "&quot;": '"',
-          "&lt;": "<",
-          "&gt;": ">",
-        })[reference.toLowerCase()] ?? " ",
-      )
-      .normalize("NFKC")
-      .replace(/\s+/g, " ")
-      .trim(),
-    NAVER_NEWS_MAX_TITLE_GRAPHEMES,
-  );
+  const normalized = normalizeArticleTitle(title);
+  return normalized && normalized.length <= 500 ? title : null;
 }
 
 export function createNaverPublisherSources(): SourceRegistryEntry[] {
@@ -142,7 +122,7 @@ export function createNaverPublisherSources(): SourceRegistryEntry[] {
 
   return [...uniquePublishers.values()].map(({ host, publisher }) =>
       sourceRegistryEntrySchema.parse({
-        sourceId: `naver-summary-${publisher.id}`,
+        sourceId: discoverySourceId(publisher.id),
         name: publisher.name,
         publisherGroupId: publisher.id,
         provenanceGroupPrefix: `naver-search:${publisher.id}`,
@@ -150,15 +130,12 @@ export function createNaverPublisherSources(): SourceRegistryEntry[] {
         feedUrl: `${NAVER_NEWS_PROXY_ORIGIN}${NAVER_NEWS_PROXY_PATH}`,
         siteUrl: `https://${host}/`,
         publisherType: publisher.id === "ebs-news" ? "official" : "news",
-        // Wire services remain supporting. For editorial outlets the API
-        // summary is treated as that outlet's report, while the later topic
-        // grouping still requires a distinct publisher and provenance key.
-        originType:
-          publisher.role === "supporting" ? "wire" : "original_reporting",
-        sourceRole: publisher.role,
+        // A publisher's domain does not establish independent reporting.
+        originType: "unknown",
+        sourceRole: "supporting",
         sourceType: "news",
         authority: "none",
-        contentUse: "evidence",
+        contentUse: "discovery_only",
         locale: "ko-KR",
         enabled: true,
         accessStatus: "allowed",
@@ -174,14 +151,14 @@ export function createNaverPublisherSources(): SourceRegistryEntry[] {
           maxRedirects: 0,
         },
         notes:
-          "네이버 검색 Open API가 정식 반환한 제목·본문 요약·원문 링크·발행시각을 저장합니다. API 요약은 후보 선정과 제한된 근거 입력에 사용하지만 기사 원문 전문으로 간주하지 않으며, 네이버 뉴스 페이지를 자동 크롤링하지 않습니다.",
+          "네이버 뉴스 검색은 제목·매체·링크·발행일과 발견 시각만 보존합니다. 전재 여부를 확인할 수 없어 독립 출처로 세지 않으며 검색 요약을 저장하거나 근거로 쓰지 않습니다.",
       }),
     );
 }
 
 /**
  * One shared batch of NAVER_NEWS_QUERIES.length sequential upstream calls
- * feeds every naver-summary-* source. Each query is isolated: a single
+ * feeds every active discovery source. Each query is isolated: a single
  * timeout or upstream error is recorded as a CollectionIssue and the loop
  * continues, so one bad call degrades coverage instead of failing all
  * publishers at once. Only an outer abort (input.signal) stops the loop.
@@ -195,10 +172,20 @@ export async function collectNaverNewsSources(input: {
   const fetchImpl = input.fetchImpl ?? fetch;
   const now = input.now ?? (() => new Date());
   const startedAt = now().toISOString();
-  const sourceById = new Map(
-    input.sources.map((source) => [source.sourceId, sourceRegistryEntrySchema.parse(source)]),
-  );
-  const itemsBySource = new Map<string, NaverItem[]>();
+  const sourceById = new Map<string, SourceRegistryEntry>();
+  for (const entry of input.sources) {
+    const source = sourceRegistryEntrySchema.parse(entry);
+    if (
+      source.enabled && source.sourceId === discoverySourceId(source.publisherGroupId) &&
+      source.contentUse === "discovery_only" && source.sourceRole === "supporting" &&
+      source.originType === "unknown"
+    ) {
+      sourceById.set(source.sourceId, source);
+    }
+  }
+  if (!sourceById.size) return new Map();
+  const itemsBySource = new Map<string, Map<string, ArticleInput>>();
+  const skippedBySource = new Map<string, number>();
   const queryIssues: CollectionIssue[] = [];
 
   for (const query of NAVER_NEWS_QUERIES) {
@@ -225,14 +212,35 @@ export async function collectNaverNewsSources(input: {
       for (const raw of payload.items) {
         if (raw === null || typeof raw !== "object") continue;
         const candidate = raw as Partial<NaverItem>;
-        const originalUrl = normalizeOriginalUrl(candidate.original_link ?? candidate.link ?? "");
-        if (!originalUrl || typeof candidate.title !== "string" || typeof candidate.description !== "string" || typeof candidate.pub_date_iso !== "string") continue;
+        const link = typeof candidate.link === "string" ? candidate.link : "";
+        const originalUrl = normalizeOriginalUrl(candidate.original_link ?? link);
+        if (!originalUrl) continue;
         const publisher = publisherForUrl(originalUrl);
         if (!publisher) continue;
-        const sourceId = `naver-summary-${publisher.id}`;
-        if (!sourceById.has(sourceId)) continue;
-        const items = itemsBySource.get(sourceId) ?? [];
-        items.push({ ...candidate, original_link: originalUrl } as NaverItem);
+        const sourceId = discoverySourceId(publisher.id);
+        const source = sourceById.get(sourceId);
+        if (!source) continue;
+        const published = isoTimestampSchema.safeParse(candidate.pub_date_iso);
+        const timestamp = published.success ? Date.parse(published.data) : NaN;
+        const parsed = articleInputSchema.safeParse({
+          sourceId,
+          externalId: "naver:" + sha256(originalUrl).slice(0, 32),
+          originalUrl,
+          hostedArticleUrl: normalizeHostedArticleUrl(link),
+          title: cleanTitle(candidate.title),
+          excerpt: null,
+          author: null,
+          publisher: source.name,
+          publishedAt: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null,
+          publishedAtPrecision: "instant",
+          discoveredAt: now().toISOString(),
+        });
+        if (!parsed.success) {
+          skippedBySource.set(sourceId, (skippedBySource.get(sourceId) ?? 0) + 1);
+          continue;
+        }
+        const items = itemsBySource.get(sourceId) ?? new Map<string, ArticleInput>();
+        items.set(originalUrl, parsed.data);
         itemsBySource.set(sourceId, items);
       }
     } catch (error) {
@@ -255,35 +263,20 @@ export async function collectNaverNewsSources(input: {
 
   const outcomes = new Map<string, SourceCollectionOutcome>();
   for (const [sourceId, source] of sourceById) {
-    const unique = new Map<string, NaverItem>();
-    for (const item of itemsBySource.get(sourceId) ?? []) {
-      const url = item.original_link;
-      if (url) unique.set(url, item);
+    const items = [...(itemsBySource.get(sourceId)?.values() ?? [])]
+      .sort((left, right) => Date.parse(right.publishedAt) - Date.parse(left.publishedAt) || left.title.localeCompare(right.title, "ko"))
+      .slice(0, source.requestPolicy.maxItemsPerRun);
+    const issues = [...queryIssues];
+    const skipped = skippedBySource.get(sourceId);
+    if (skipped) {
+      issues.push({
+        code: "ITEM_SKIPPED",
+        message: `제목 또는 발행일이 올바르지 않은 검색 결과 ${skipped}건을 제외했습니다.`,
+        retryable: false,
+        itemIndex: null,
+      });
     }
-    const items = [...unique.values()]
-      .sort((left, right) => Date.parse(right.pub_date_iso) - Date.parse(left.pub_date_iso) || left.title.localeCompare(right.title, "ko"))
-      .slice(0, source.requestPolicy.maxItemsPerRun)
-      .map((item) => ({
-        sourceId,
-        externalId: `naver:${sha256(item.original_link ?? item.link).slice(0, 32)}`,
-        originalUrl: item.original_link ?? item.link,
-        hostedArticleUrl: normalizeHostedArticleUrl(item.link),
-        title: clean(item.title),
-        excerpt: clean(item.description),
-        author: null,
-        publisher: source.name,
-        publishedAt: new Date(item.pub_date_iso).toISOString(),
-        publishedAtPrecision: "instant" as const,
-        discoveredAt: now().toISOString(),
-      }));
-    const status: SourceCollectionOutcome["status"] =
-      items.length > 0
-        ? queryIssues.length > 0
-          ? "partial"
-          : "succeeded"
-        : queryIssues.length > 0
-          ? "failed"
-          : "succeeded";
+    const status = !issues.length ? "succeeded" : items.length ? "partial" : "failed";
     outcomes.set(
       sourceId,
       sourceCollectionOutcomeSchema.parse({
@@ -292,7 +285,7 @@ export async function collectNaverNewsSources(input: {
         startedAt,
         finishedAt: now().toISOString(),
         items,
-        issues: status === "succeeded" ? [] : queryIssues,
+        issues,
       }),
     );
   }

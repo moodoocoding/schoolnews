@@ -14,6 +14,11 @@ export function validEvidenceItems(): EvidenceItem[] {
   return structuredClone(evidenceItemsFixture);
 }
 
+// The expiry is part of the request fingerprint. Reuse one 30-day window
+// for every request in this test module, including retries.
+const fetchedAt = Date.now();
+const retentionExpiresAt = new Date(fetchedAt + 30 * 86_400_000).toISOString();
+
 export function validArticleDocuments(): ArticleModelDocument[] {
   return evidenceItemsFixture.map((evidence, index) => {
     const contentText =
@@ -31,8 +36,8 @@ export function validArticleDocuments(): ArticleModelDocument[] {
       publishedAt: evidence.publishedAt,
       contentText,
       contentHash: createHash("sha256").update(contentText).digest("hex"),
-      fetchedAt: "2026-08-12T00:00:00.000Z",
-      retentionExpiresAt: "2026-09-11T00:00:00.000Z",
+      fetchedAt: new Date(fetchedAt).toISOString(),
+      retentionExpiresAt,
       rightsBasisUrl: "https://example.com/terms/news-use",
       termsReviewedAt: "2026-08-12T00:00:00.000Z",
     };

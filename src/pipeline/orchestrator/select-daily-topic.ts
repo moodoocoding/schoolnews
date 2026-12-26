@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import {
   topicCandidateSchema,
+  publicationDateKstSchema,
   type EvidenceItem,
   type NormalizedArticle,
   type SourceRegistryEntry,
@@ -13,7 +14,7 @@ import {
   scoreTopicSignals,
 } from "../scoring";
 
-export const DAILY_TOPIC_SELECTION_VERSION = "daily-topic-selection-v3";
+export const DAILY_TOPIC_SELECTION_VERSION = "daily-topic-selection-v4";
 export const RELATED_TITLE_SIMILARITY_THRESHOLD = 0.42;
 export const IMMEDIATE_PUBLICATION_THRESHOLDS = Object.freeze({
   total: 82,
@@ -50,6 +51,7 @@ export type DailyTopicSelectionResult =
     };
 
 export interface SelectDailyTopicInput {
+  runDate?: string;
   articles: readonly NormalizedArticle[];
   evidenceItems: readonly EvidenceItem[];
   sources: readonly SourceRegistryEntry[];
@@ -157,6 +159,7 @@ function uniqueById<T extends { sourceId: string }>(items: readonly T[]): T[] {
 }
 
 function buildCandidate(input: {
+  runDate?: string;
   articles: readonly NormalizedArticle[];
   evidenceItems: readonly EvidenceItem[];
   sources: readonly SourceRegistryEntry[];
@@ -165,7 +168,8 @@ function buildCandidate(input: {
 }): { candidate: TopicCandidate; evidenceItems: EvidenceItem[] } | null {
   const articleIds = new Set(input.articles.map((article) => article.articleId));
   const evidenceItems = input.evidenceItems
-    .filter((item) => articleIds.has(item.articleId))
+    .filter((item) => articleIds.has(item.articleId) &&
+      item.locator !== "뉴스 검색 API 요약" && !item.sourceId.startsWith("naver-summary-"))
     .sort(
       (left, right) =>
         left.evidenceId.localeCompare(right.evidenceId, "en") ||
@@ -235,7 +239,7 @@ function buildCandidate(input: {
   const evidenceIds = [...new Set(evidenceItems.map((item) => item.evidenceId))]
     .sort();
   const candidate = topicCandidateSchema.parse({
-    topicId: `topic:daily:${sha256(identity).slice(0, 32)}`,
+    topicId: `topic:daily:${input.runDate ? input.runDate + ":" : ""}${sha256(identity).slice(0, 32)}`,
     articleIds: [...articleIds].sort(),
     evidenceIds,
     score,
@@ -264,9 +268,15 @@ function buildCandidate(input: {
 export function selectDailyTopic(
   input: Readonly<SelectDailyTopicInput>,
 ): DailyTopicSelectionResult {
-  const groups = groupRelatedArticles(input.articles);
+  const discovery = new Set(input.sources
+    .filter((source) => source.contentUse === "discovery_only")
+    .map((source) => source.sourceId));
+  const groups = groupRelatedArticles(input.articles.filter((item) =>
+    !discovery.has(item.sourceId) && !item.sourceId.startsWith("naver-summary-")));
+  const runDate = publicationDateKstSchema.optional().parse(input.runDate);
   const eligible = groups.flatMap((articles) => {
     const built = buildCandidate({
+      runDate,
       articles,
       evidenceItems: input.evidenceItems,
       sources: input.sources,

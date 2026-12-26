@@ -7,6 +7,7 @@ import {
 import type { GenerationProviderErrorCode } from "./errors";
 
 export type DailyGenerationFailureCode =
+  | "CHECKPOINT_FAILED"
   | "MODEL_PROVIDER_ERROR"
   | "BUDGET_EXCEEDED"
   | "QUALITY_REJECTED";
@@ -121,6 +122,7 @@ export function mapPostGenerationForDailyStage(
           }
         : invalidSource(usage);
     case "MODEL_PROVIDER_ERROR":
+      if (source.providerErrorCode === "INVALID_GENERATION_INPUT") return invalidSource(usage);
       return {
         disposition: "failed",
         errorCode: "MODEL_PROVIDER_ERROR",
@@ -130,6 +132,7 @@ export function mapPostGenerationForDailyStage(
         post: null,
         usage,
       };
+    case "CHECKPOINT_FAILED":
     case null:
       return invalidSource(usage);
   }

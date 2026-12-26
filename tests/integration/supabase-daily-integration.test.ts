@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { GENERATED_POST_PROMPT_VERSION } from "../../src/prompts";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type {
   ArticleInput,
@@ -501,7 +502,7 @@ function setup(sources: readonly SourceRegistryEntry[]) {
             providerId: "supabase-fake",
             modelId: "supabase-fake-v1",
           },
-          promptVersion: "generated-post-v8-grounded-documents",
+          promptVersion: GENERATED_POST_PROMPT_VERSION,
           reservationPolicyVersion: "fake-reservation-v1",
           reservation: (request: { maxOutputTokens: number }) => ({
             inputTokens: 500,
@@ -648,6 +649,20 @@ describe("Supabase fake-only 전체 일일 실행", () => {
     expect(fake.receiptCalls).toBe(0);
   });
 
+  it("요청 제한을 늘려도 전체 실행 한도보다 긴 모델 대기 시간을 임대하지 않는다", async () => {
+    const fake = setup([primarySource, independentSource]);
+    fake.options.generation!.budget.maxCallSeconds = 60;
+    fake.options.limits = { ...fake.options.limits, maxRunSeconds: 240 };
+    const acquire = vi.spyOn(fake.options.store, "acquireLease");
+    const result = await runSupabaseDailyPipeline(fake.options);
+    const { lease } = acquire.mock.calls[0][0];
+    expect(Date.parse(lease.expiresAt) - Date.parse(lease.acquiredAt)).toBe(241_000);
+    expect(fake.provider.calls[0].timeoutMs).toBe(60_000);
+    expect(result.status).toBe("executed");
+    expect(fake.semanticCalls).toBe(1);
+    expect(fake.publishInputs).toHaveLength(1);
+  });
+
   it("collect→score→ledgered generate→validate→publish를 정확한 계보로 실행한다", async () => {
     const fake = setup([primarySource, independentSource]);
     fake.contentPersistence.ambiguousCollect = true;
@@ -707,6 +722,62 @@ describe("Supabase fake-only 전체 일일 실행", () => {
     expect(mutationRevisions).toEqual([...mutationRevisions].sort((a, b) => a - b));
   });
 
+  it("현재 승인 등록부가 비면 과거 자료가 있더라도 모델·발행 단계로 넘기지 않는다", async () => {
+    const fake = setup([primarySource, independentSource]);
+    const result = await runSupabaseDailyPipeline({ ...fake.options, approvedSourceIds: new Set() });
+    if (result.status !== "executed") throw new Error(result.status);
+    expect(result.journal.run.status).toBe("succeeded_without_publish");
+    expect(fake.ledger.prepareInputs).toHaveLength(0);
+    expect(fake.publishInputs).toHaveLength(0);
+  });
+
+  it.each(["SOURCE_UNAVAILABLE", "INVALID_SOURCE_DATA"])(
+    "모델 예약 전 %s 실패는 비용 초과로 오인하지 않는다", async (code) => {
+      const fake = setup([primarySource, independentSource]);
+      if (code === "SOURCE_UNAVAILABLE") {
+        fake.options.generation!.articleFullText!.getSelected = async () => { throw new Error("offline"); };
+      } else {
+        fake.options.generation!.buildArticleDocuments = () => [];
+      }
+      const result = await runSupabaseDailyPipeline(fake.options);
+      if (result.status !== "executed") throw new Error(result.status);
+      expect(result.journal.run.steps.find((step) => step.stage === "generate"))
+        .toMatchObject({ status: "failed", errorCode: code });
+      expect(result.journal.run.usage).toMatchObject({ modelCalls: 0, hasUnpricedCalls: false });
+      expect(fake.ledger.prepareInputs).toHaveLength(0);
+      expect(fake.publishInputs).toHaveLength(0);
+    },
+  );
+
+  it("7일 창 밖의 과거 행과 충돌하는 기사만 빼고 나머지를 보존한다", async () => {
+    const fake = setup([primarySource, independentSource]);
+    fake.options.editorialMaterials = {
+      getRolling: async () => ({ articles: [], evidenceItems: [] }),
+      getExistingArticleIds: async (articles) => articles
+        .filter((item) => item.sourceId === independentSource.sourceId).map((item) => item.articleId),
+    };
+    await runSupabaseDailyPipeline(fake.options);
+    const persisted = fake.contentPersistence.collectInputs[0];
+    expect(persisted.articles.map((item) => item.sourceId)).toEqual([primarySource.sourceId]);
+    expect(persisted.evidenceItems.map((item) => item.sourceId)).toEqual([primarySource.sourceId]);
+  });
+
+  it("이전 출처와 URL이 겹치는 발견 기사를 새 출처로 재등록하지 않는다", async () => {
+    const fake = setup([primarySource, independentSource]);
+    const article = normalizeArticle(articleFor(primarySource), primarySource);
+    fake.options.editorialMaterials = {
+      getRolling: async () => ({
+        articles: [{ ...article, sourceId: "naver-summary-legacy" }], evidenceItems: [],
+      }),
+    };
+    const result = await runSupabaseDailyPipeline(fake.options);
+    expect(result.status).toBe("executed");
+    const persisted = fake.contentPersistence.collectInputs[0];
+    expect(persisted.articles.map((item) => item.sourceId)).toEqual([independentSource.sourceId]);
+    expect(persisted.evidenceItems.map((item) => item.sourceId)).toEqual([independentSource.sourceId]);
+    expect(fake.ledger.prepareInputs).toHaveLength(0);
+  });
+
   it("같은 날 수집 재실행을 출처 간격 저장소로 제한하지 않는다", async () => {
     const fake = setup([primarySource]);
     let reservationCalls = 0;
@@ -747,6 +818,7 @@ describe("Supabase fake-only 전체 일일 실행", () => {
   });
 
   it("당일 수집원이 모두 막혀도 최근 7일 자료가 있으면 수집 단계를 실패시키지 않는다", async () => {
+    const warning = vi.spyOn(console, "error").mockImplementation(() => {});
     const fake = setup([primarySource, independentSource]);
     fake.options.collectSource = async (source) => ({
       sourceId: source.sourceId,
@@ -794,6 +866,13 @@ describe("Supabase fake-only 전체 일일 실행", () => {
     });
     expect(result.journal.run.status).toBe("succeeded_without_publish");
     expect(fake.collectorCalls).toBe(0);
+    const alerts = warning.mock.calls.map(([message]) => message);
+    warning.mockRestore();
+    expect(alerts.map((line) => JSON.parse(line))).toContainEqual(expect.objectContaining({
+      event: "COLLECTION_OUTAGE", runId: result.journal.run.runId, stage: "collect",
+      failedSourceIds: expect.arrayContaining([primarySource.sourceId, independentSource.sourceId]),
+      action: "CHECK_SOURCE_AVAILABILITY", usingHistory: true,
+    }));
     expect(fake.contentPersistence.collectInputs).toHaveLength(1);
     expect(
       (fake.contentPersistence.collectInputs[0].artifact.payload as {

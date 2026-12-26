@@ -63,6 +63,21 @@ function fake(post: GeneratedPost | ((request: { purpose: string }) => unknown))
 }
 
 describe("게시물 생성 오케스트레이터", () => {
+  it("미승인 검색 요약은 호출 전에 거부하고 불명 비용을 만들지 않는다", async () => {
+    const provider = fake(validGeneratedPost());
+    const documents = validArticleDocuments();
+    documents[0].documentKind = "licensed_api_summary";
+    const result = await runPostGeneration({
+      provider, evidenceItems: validEvidenceItems(), articleDocuments: documents,
+      evidencePolicy: "primary_plus_independent", budget, semanticEvaluator,
+    });
+    expect(provider.calls).toHaveLength(0);
+    expect(result).toMatchObject({
+      providerErrorCode: "INVALID_GENERATION_INPUT", audits: [], attempts: [],
+      usage: { modelCalls: 0, hasUnpricedCalls: false },
+    });
+  });
+
   it("구조·의미·예산을 통과한 초안만 반환한다", async () => {
     const provider = fake(validGeneratedPost());
     const result = await runPostGeneration({
@@ -116,6 +131,27 @@ describe("게시물 생성 오케스트레이터", () => {
       "revision",
       "semantic_review",
     ]);
+  });
+
+  it("비공개 편집에서 짧은 초안은 외부 심사를 쓰지 않고 남은 두 번으로 수정·심사한다", async () => {
+    const provider = fake(({ purpose }) => {
+      const post = validGeneratedPost();
+      if (purpose === "draft") {
+        for (const paragraph of post.body) {
+          for (const sentence of paragraph.sentences) sentence.text = "짧은 초안입니다.";
+        }
+      }
+      return post;
+    });
+    const result = await runPostGeneration({
+      provider, semanticEvaluator, budget: { ...budget, maxModelCalls: 3 },
+      evidenceItems: validEvidenceItems(), articleDocuments: validArticleDocuments(),
+      evidencePolicy: "primary_plus_independent",
+      editorialBrief: { newFact: "변경 발표", benefit: "편의", tradeoff: "판단", question: "누가 정할까요?" },
+    });
+    expect(result.status).toBe("validated");
+    expect(result.audits.map((item) => item.purpose)).toEqual(["draft", "revision", "semantic_review"]);
+    expect(provider.calls[1].revisionReasons).toContain("CONTENT_TOO_SHORT");
   });
 
   it("수정본도 실패하면 초안을 노출하지 않고 보류한다", async () => {

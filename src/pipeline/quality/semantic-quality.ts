@@ -9,8 +9,9 @@ import {
   type SemanticFinding,
   type SemanticReview,
 } from "../../contracts";
+import { hasIndependentEventPair } from "./event-evidence";
 
-export const SEMANTIC_QUALITY_VERSION = "semantic-quality-v1";
+export const SEMANTIC_QUALITY_VERSION = "semantic-quality-v3";
 
 type BlockingReason = QualityResult["blockingReasons"][number];
 type QualityCheck = QualityResult["checks"][number];
@@ -223,14 +224,7 @@ function findSingleSourceCausalOverreach(
         const item = evidenceCatalog.get(evidenceId);
         return item ? [item] : [];
       });
-      const publisherGroups = new Set(
-        evidence.map((item) => item.publisherGroupId),
-      );
-      const provenanceGroups = new Set(
-        evidence.map((item) => item.provenanceGroupKey),
-      );
-
-      if (publisherGroups.size >= 2 && provenanceGroups.size >= 2) {
+      if (hasIndependentEventPair(evidence)) {
         continue;
       }
 
@@ -246,7 +240,7 @@ function findSingleSourceCausalOverreach(
         ? "직접 사실 권한이 없는 RSS 요약을 포함한 단일 계열 근거"
         : hasUnverifiedSearchSummary
           ? "직접 사실 권한이 없는 뉴스 검색 API 요약을 포함한 단일 계열 근거"
-          : "독립적인 publisher·provenance 그룹이 부족한 근거";
+          : "서로 독립적인 사건 근거가 부족한 자료";
 
       findings.push({
         code: "CAUSAL_OVERREACH",
@@ -295,77 +289,44 @@ function numericTokenIsSupported(
   );
 }
 
-function displayNumericToken(token: NumericToken): string {
-  return `${token.value}${token.unit}`;
-}
-
-function findUnsupportedNumericClaims(
-  post: GeneratedPost,
-  evidenceCatalog: ReadonlyMap<string, EvidenceItem>,
-): SemanticFinding[] {
-  const findings: SemanticFinding[] = [];
-
-  for (const claim of post.claims) {
-    const claimTokens = numericTokens(claim.text);
-    if (claimTokens.length === 0) {
-      continue;
-    }
-
-    const evidenceIds = unique(
-      claim.evidenceRefs.map((reference) => reference.evidenceId),
-    );
-    const evidenceTokens = evidenceIds.flatMap((evidenceId) =>
-      numericTokens(evidenceCatalog.get(evidenceId)?.passage ?? ""),
-    );
-    const unsupportedTokens = claimTokens.filter(
-      (claimToken) => !numericTokenIsSupported(claimToken, evidenceTokens),
-    );
-
-    if (unsupportedTokens.length === 0) {
-      continue;
-    }
-
-    findings.push({
-      code: "UNSUPPORTED_CLAIM",
-      message: `주장 ${claim.claimId}의 수치·날짜가 연결된 근거 passage에서 확인되지 않습니다: ${unsupportedTokens.map(displayNumericToken).join(", ")}`,
-      claimIds: [claim.claimId],
-      evidenceIds,
-    });
-  }
-
-  return findings;
-}
-
-function findUnsupportedPublicNumericText(
+function findUnsupportedNumericText(
   post: GeneratedPost,
   surfaces: readonly TextSurface[],
   evidenceCatalog: ReadonlyMap<string, EvidenceItem>,
 ): SemanticFinding[] {
   const findings: SemanticFinding[] = [];
+  const claims = new Map(post.claims.map((claim) => [claim.claimId, claim]));
+  const tokensById = new Map(
+    Array.from(evidenceCatalog, ([id, item]) => [id, numericTokens(item.passage)]),
+  );
 
-  for (const surface of surfaces.filter(
-    (candidate) => !candidate.label.startsWith("주장 "),
-  )) {
-    const surfaceTokens = numericTokens(surface.text);
-    if (surfaceTokens.length === 0) {
-      continue;
-    }
-    const evidenceIds = evidenceIdsForClaims(post, surface.claimIds);
-    const evidenceTokens = evidenceIds.flatMap((evidenceId) =>
-      numericTokens(evidenceCatalog.get(evidenceId)?.passage ?? ""),
+  for (const surface of surfaces) {
+    const tokens = numericTokens(surface.text);
+    if (!tokens.length) continue;
+
+    // The public sentence carries all of its claims' citations. Each direct
+    // source must confirm the whole number/date, never just part of it.
+    const claimIds = unique(surface.claimIds);
+    const linked = claimIds.flatMap((id) => claims.get(id) ?? []);
+    const refs = linked.flatMap((claim) => claim.evidenceRefs);
+    const direct = refs.filter((ref) => ref.support === "direct");
+    // Context can support a background observation on its own. It cannot
+    // fill gaps in, or substitute for, a direct citation of an event fact.
+    const required = direct.length ? direct : refs;
+    const unsupported = required.filter((ref) => {
+      const passage = tokensById.get(ref.evidenceId) ?? [];
+      return tokens.some((token) => !numericTokenIsSupported(token, passage));
+    });
+    const missingDirect = linked.some((claim) =>
+      claim.kind === "fact" && !claim.evidenceRefs.some((ref) => ref.support === "direct"),
     );
-    const unsupportedTokens = surfaceTokens.filter(
-      (token) => !numericTokenIsSupported(token, evidenceTokens),
-    );
-    if (unsupportedTokens.length === 0) {
-      continue;
-    }
+    if (required.length && !unsupported.length && !missingDirect) continue;
 
     findings.push({
       code: "UNSUPPORTED_CLAIM",
-      message: `${surface.label}의 수치·날짜가 연결된 근거 passage에서 확인되지 않습니다: ${unsupportedTokens.map(displayNumericToken).join(", ")}`,
-      claimIds: unique(surface.claimIds),
-      evidenceIds: unique(evidenceIds),
+      message: `${surface.label}의 수치·날짜를 각 근거에서 모두 확인할 수 없습니다. 직접 뒷받침하는 원문에만 연결하고 출처가 다르면 주장과 문장을 나누세요.`,
+      claimIds,
+      evidenceIds: unique(unsupported.map((ref) => ref.evidenceId)),
     });
   }
 
@@ -506,8 +467,7 @@ export function runSemanticQualityGate(
     surfaces,
     evidenceCatalog,
   );
-  const numericFindings = findUnsupportedNumericClaims(post, evidenceCatalog);
-  const publicNumericFindings = findUnsupportedPublicNumericText(
+  const numericFindings = findUnsupportedNumericText(
     post,
     surfaces,
     evidenceCatalog,
@@ -521,7 +481,6 @@ export function runSemanticQualityGate(
     ...promotionalFindings,
     ...causalFindings,
     ...numericFindings,
-    ...publicNumericFindings,
     ...evaluator.findings,
   ]);
 
@@ -543,10 +502,8 @@ export function runSemanticQualityGate(
     ),
     check(
       "numeric_evidence_support",
-      numericFindings.length === 0 && publicNumericFindings.length === 0,
-      [...numericFindings, ...publicNumericFindings].map(
-        (finding) => finding.message,
-      ),
+      numericFindings.length === 0,
+      numericFindings.map((finding) => finding.message),
     ),
     evaluator.check,
   ];

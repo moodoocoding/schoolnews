@@ -4,11 +4,11 @@ import { z } from "zod";
 
 import {
   articleModelDocumentSchema,
+  evidenceItemSchema,
   identifierSchema,
   publicationDateKstSchema,
   type ArticleModelDocument,
   type EvidenceItem,
-  type SourceRegistryEntry,
 } from "../contracts";
 import type { CollectedArticleFullText } from "../pipeline/collectors/full-text-collector";
 
@@ -130,86 +130,53 @@ export type PersistArticleFullTextsInput = Omit<
 export function buildArticleModelDocuments(input: {
   evidenceItems: readonly EvidenceItem[];
   fullTexts: readonly StoredArticleFullText[];
-  apiSummarySources?: readonly SourceRegistryEntry[];
-  now?: Date;
 }): ArticleModelDocument[] {
   const fullTextByArticle = new Map(
     input.fullTexts.map((fullText) => [fullText.articleId, fullText]),
   );
   if (
     fullTextByArticle.size !== input.fullTexts.length ||
-    new Set(input.evidenceItems.map((item) => item.evidenceId)).size !==
-      input.evidenceItems.length
+    new Set(input.evidenceItems.map((item) => item.evidenceId)).size !== input.evidenceItems.length ||
+    new Set(input.evidenceItems.map((item) => item.articleId)).size !== input.evidenceItems.length
   ) {
     throw new SupabaseArticleFullTextError("INVALID_INPUT");
   }
-  const sourceById = new Map(
-    (input.apiSummarySources ?? []).map((source) => [source.sourceId, source]),
-  );
-  const now = input.now ?? new Date();
-  const documents = input.evidenceItems.map((evidence) => {
-    const fullText = fullTextByArticle.get(evidence.articleId);
-    if (fullText) {
-      if (
-        fullText.sourceId !== evidence.sourceId ||
-        fullText.permission.policyReferenceUrls.length === 0
-      ) {
-        throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
-      }
-      return articleModelDocumentSchema.parse({
-        documentKind: "reviewed_full_text",
-        documentId: `document:${fullText.bodySha256.slice(0, 32)}`,
-        articleId: evidence.articleId,
-        sourceId: evidence.sourceId,
-        evidenceId: evidence.evidenceId,
-        sourceName: evidence.sourceName,
-        title: evidence.title,
-        publishedAt: evidence.publishedAt,
-        contentText: fullText.bodyText,
-        contentHash: fullText.bodySha256,
-        fetchedAt: fullText.collectedAt,
-        retentionExpiresAt: fullText.retentionUntil,
-        rightsBasisUrl: [...fullText.permission.policyReferenceUrls].sort()[0],
-        termsReviewedAt: fullText.permission.accessReviewedAt,
-      });
-    }
+  if (input.evidenceItems.length !== fullTextByArticle.size) {
+    throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
+  }
 
-    const source = sourceById.get(evidence.sourceId);
+  return input.evidenceItems.map((evidence) => {
+    const parsed = collectedFullTextSchema.safeParse(fullTextByArticle.get(evidence.articleId));
+    const passage = evidenceItemSchema.shape.passage.safeParse(evidence.passage);
     if (
-      !source ||
-      source.collectionType !== "api" ||
-      source.contentUse !== "evidence" ||
-      source.accessStatus !== "allowed" ||
-      evidence.locator !== "뉴스 검색 API 요약" ||
-      !evidence.passage.trim() ||
-      source.policyReferenceUrls.length === 0
+      !parsed.success ||
+      parsed.data.sourceId !== evidence.sourceId ||
+      parsed.data.canonicalUrl !== evidence.url ||
+      !passage.success || passage.data !== evidence.passage ||
+      !parsed.data.bodyText.includes(passage.data) ||
+      createHash("sha256").update(passage.data).digest("hex") !== evidence.passageHash ||
+      evidence.locator === "뉴스 검색 API 요약"
     ) {
       throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
     }
-    const contentHash = createHash("sha256")
-      .update(evidence.passage)
-      .digest("hex");
+    const fullText = parsed.data;
     return articleModelDocumentSchema.parse({
-      documentKind: "licensed_api_summary",
-      documentId: `document:${contentHash.slice(0, 32)}`,
+      documentKind: "reviewed_full_text",
+      documentId: `document:${fullText.bodySha256.slice(0, 32)}`,
       articleId: evidence.articleId,
       sourceId: evidence.sourceId,
       evidenceId: evidence.evidenceId,
       sourceName: evidence.sourceName,
       title: evidence.title,
       publishedAt: evidence.publishedAt,
-      contentText: evidence.passage,
-      contentHash,
-      fetchedAt: now.toISOString(),
-      retentionExpiresAt: new Date(now.getTime() + 86_400_000).toISOString(),
-      rightsBasisUrl: [...source.policyReferenceUrls].sort()[0],
-      termsReviewedAt: source.accessReviewedAt,
+      contentText: fullText.bodyText,
+      contentHash: fullText.bodySha256,
+      fetchedAt: fullText.collectedAt,
+      retentionExpiresAt: fullText.retentionUntil,
+      rightsBasisUrl: [...fullText.permission.policyReferenceUrls].sort()[0],
+      termsReviewedAt: fullText.permission.accessReviewedAt,
     });
   });
-  if (documents.length !== input.evidenceItems.length) {
-    throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
-  }
-  return documents;
 }
 
 export class SupabaseArticleFullTextError extends Error {

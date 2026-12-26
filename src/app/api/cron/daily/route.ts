@@ -58,6 +58,7 @@ export async function GET(request: Request): Promise<Response> {
       runDate: result.journal.run.runDate,
       runStatus: result.journal.run.status,
       terminalReason: result.journal.terminalReason,
+      missedDeadline: result.missedDeadline,
       published: result.journal.run.steps.some(
         (step) => step.stage === "publish" && step.status === "succeeded",
       ),

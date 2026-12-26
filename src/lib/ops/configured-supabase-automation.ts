@@ -13,18 +13,21 @@ import {
   RSS_SOURCE_REGISTRY,
 } from "../../pipeline/collectors";
 import {
+  decidePublicationCadence,
   mapSupabasePublicationForGeneration,
   runSupabaseDailyPipeline,
 } from "../../pipeline/orchestrator";
 import type { ConfiguredSupabasePipelineRepositories } from "../../db/supabase/configured-pipeline.repositories";
 import { buildArticleModelDocuments } from "../../repositories";
+import { FULL_TEXT_SOURCE_POLICIES, fullTextSourcePolicySchema } from "../../pipeline/collectors/full-text-policy";
 
 export const PRODUCTION_GENERATION_BUDGET = Object.freeze({
   maxModelCalls: 4,
   maxInputTokens: 80_000,
   maxOutputTokens: 4_000,
   maxEstimatedCostUsd: 1,
-  maxCallSeconds: 30,
+  // The daily runner also caps each stage at the remaining run deadline.
+  maxCallSeconds: 60,
 });
 
 export const PRODUCTION_RUN_LIMITS = Object.freeze({
@@ -97,11 +100,12 @@ export async function runConfiguredSupabaseAutomation(input: {
     | ReturnType<typeof collectNaverNewsSources>
     | undefined;
 
-  return runSupabaseDailyPipeline({
+  const result = await runSupabaseDailyPipeline({
     store: repositories.dailyRun,
     workspace: repositories.workspace,
     contentPersistence: repositories.contentPersistence,
     editorialMaterials: repositories.editorialMaterials,
+    approvedSourceIds: new Set(FULL_TEXT_SOURCE_POLICIES.keys()),
     publisher: repositories.publisher,
     publishReceipt: repositories.publishReceipt,
     sources,
@@ -129,13 +133,25 @@ export async function runConfiguredSupabaseAutomation(input: {
       generatedRoutes: rawRoutes.generatedRoutes,
       semanticRoutes: rawRoutes.semanticRoutes,
       articleFullText: repositories.articleFullText,
-      buildArticleDocuments: (documents) =>
-        buildArticleModelDocuments({
-          ...documents,
-          apiSummarySources: documents.sources,
-        }),
+      buildArticleDocuments: (input) => {
+        for (const text of input.fullTexts) {
+          const policy = fullTextSourcePolicySchema.parse(FULL_TEXT_SOURCE_POLICIES.get(text.sourceId));
+          const fetched = Date.parse(text.collectedAt);
+          if (policy.sourceId !== text.sourceId ||
+              !policy.allowedOrigins.includes(new URL(text.canonicalUrl).origin) ||
+              !policy.allowedOrigins.includes(new URL(text.finalUrl).origin) ||
+              policy.accessReviewedAt !== text.permission.accessReviewedAt ||
+              !text.permission.policyReferenceUrls.every((url) => policy.policyReferenceUrls.includes(url)) ||
+              fetched > Date.now() || fetched < Date.parse(policy.accessReviewedAt) ||
+              Date.parse(text.retentionUntil) > fetched + policy.retentionDays * 86_400_000 ||
+              Array.from(text.bodyText).length > policy.maxTextCharacters) {
+            throw new TypeError("SOURCE_APPROVAL_CHANGED");
+          }
+        }
+        return buildArticleModelDocuments(input);
+      },
     },
-    collectionConfigurationId: "official-rss-and-naver-summaries-v6",
+    collectionConfigurationId: "official-rss-and-naver-discovery-v7",
     previousPostTitles: history.titles,
     previousContentFingerprints: history.contentFingerprints,
     latestPublicationDateKst: history.latestPublicationDateKst,
@@ -145,4 +161,21 @@ export async function runConfiguredSupabaseAutomation(input: {
     ownerId: input.ownerId,
     abortSignal: input.abortSignal,
   });
+  if (result.status === "busy") return result;
+  const { run, terminalReason } = result.journal;
+  const published = run.steps.some((step) => step.stage === "publish" && step.status === "succeeded");
+  const missedDeadline = !published && decidePublicationCadence({
+    runDate: run.runDate, latestPublicationDateKst: history.latestPublicationDateKst,
+  }).forceBestCandidate;
+  if (result.status === "executed" && (missedDeadline || run.status === "failed" || run.status === "blocked")) {
+    console.error(JSON.stringify({
+      event: missedDeadline ? "PUBLICATION_DEADLINE_MISSED" : "AUTOMATION_FAILED",
+      runId: run.runId, runDate: run.runDate, terminalReason,
+      stage: run.steps.find((step) => step.status === "failed")?.stage ??
+        run.currentStage ?? (terminalReason === "NO_ELIGIBLE_TOPIC" ? "score" : "run"),
+      action: terminalReason === "NO_ELIGIBLE_TOPIC" && !FULL_TEXT_SOURCE_POLICIES.size
+        ? "CHECK_APPROVED_SOURCE_PAIRS" : "CHECK_RUN_JOURNAL",
+    }));
+  }
+  return { ...result, missedDeadline };
 }
