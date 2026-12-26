@@ -3,9 +3,12 @@ import type {
   PublishedSource,
 } from "@/contracts";
 import styles from "@/styles/article.module.css";
+import gallery from "@/styles/gallery.module.css";
 
 import { CitationLinks } from "./citation-links";
-import { formatPublicationDate } from "./presentation";
+import { EditionLabel } from "./edition-label";
+import { ReadingArrow } from "./reading-arrow";
+import { formatHeadline, formatPublicationDate } from "./presentation";
 
 function SourceMetadata({ source }: { source: PublishedSource }) {
   return (
@@ -22,16 +25,14 @@ function SourceMetadata({ source }: { source: PublishedSource }) {
 export function PublishedPostArticle({ post }: { post: PublishedPostDetail }) {
   return (
     <article className={styles.article}>
-      <header className={styles.articleHeader}>
-        <time className={styles.articleDate} dateTime={post.publicationDateKst}>
-          {formatPublicationDate(post.publicationDateKst)}
-        </time>
-        <h1 className={styles.articleTitle}>{post.title}</h1>
+      <header>
+        <EditionLabel label="아티클" publicationDateKst={post.publicationDateKst} />
+        <h1 className={gallery.coverTitle}>{formatHeadline(post.title)}</h1>
       </header>
 
       <section aria-labelledby="one-line-summary" className={styles.leadSection}>
-        <h2 id="one-line-summary">오늘의 한 줄 요약</h2>
-        <p>
+        <h2 className="sr-only" id="one-line-summary">오늘의 한 줄 요약</h2>
+        <p className={gallery.coverSummary}>
           {post.oneLineSummary.text}
           <CitationLinks
             sourceIds={post.oneLineSummary.sourceIds}
@@ -40,8 +41,8 @@ export function PublishedPostArticle({ post }: { post: PublishedPostDetail }) {
         </p>
       </section>
 
-      <section aria-labelledby="what-happened" className={styles.section}>
-        <h2 id="what-happened">무슨 일이 있었나요?</h2>
+      <section aria-labelledby="what-happened">
+        <h2 className="sr-only" id="what-happened">무슨 일이 있었나요?</h2>
         <div className={styles.prose}>
           {post.body.map((paragraph, paragraphIndex) => (
             <p key={`${post.id}-paragraph-${paragraphIndex + 1}`}>
@@ -60,9 +61,9 @@ export function PublishedPostArticle({ post }: { post: PublishedPostDetail }) {
         </div>
       </section>
 
-      <section aria-labelledby="questions" className={styles.section}>
+      <section aria-labelledby="questions" className={styles.questionSection}>
         <h2 id="questions">함께 생각해 볼 질문</h2>
-        <ul className={styles.questionList}>
+        <ul className={styles.questionList} role="list">
           {post.questions.map((question) => (
             <li key={question}>{question}</li>
           ))}
@@ -76,14 +77,17 @@ export function PublishedPostArticle({ post }: { post: PublishedPostDetail }) {
             const sourceNumber = index + 1;
 
             return (
-              <li id={`source-${sourceNumber}`} key={source.id}>
+              <li id={`source-${sourceNumber}`} key={source.id} tabIndex={-1}>
                 <a
                   href={source.originalUrl}
                   rel="noopener noreferrer"
                   target="_blank"
                 >
                   {source.title}
-                  <span className={styles.newWindowHint}> (새 창)</span>
+                  <span className={styles.newWindowHint}>
+                    <ReadingArrow direction="external" size={15} />
+                  </span>
+                  <span className="sr-only"> (새 창)</span>
                 </a>
                 <SourceMetadata source={source} />
               </li>

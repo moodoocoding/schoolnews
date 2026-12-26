@@ -1,24 +1,21 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  formatHeadline,
   formatPublicationDate,
   getCitationNumbers,
-  getPatternProperties,
 } from "../../src/components/presentation";
 
 describe("UI presentation helpers", () => {
+  it("제목에서 의존 명사만 다음 줄로 밀리지 않도록 띄어쓰기를 유지한다", () => {
+    expect(formatHeadline("앱을 쓰는 데 필요한 것")).toBe("앱을 쓰는\u00a0데 필요한 것");
+    expect(formatHeadline("멈출 수 있을까")).toBe("멈출\u00a0수 있을까");
+    expect(formatHeadline("배우는 데이터와 수학")).toBe("배우는 데이터와 수학");
+  });
+
   it("formats a KST publication day without shifting the date", () => {
     expect(formatPublicationDate("2026-08-02")).toBe("2026년 8월 2일");
     expect(formatPublicationDate("not-a-date")).toBe("not-a-date");
-  });
-
-  it("returns deterministic and seed-specific pattern properties", () => {
-    const first = getPatternProperties("post-20260812-gallery-visual");
-    const repeated = getPatternProperties("post-20260812-gallery-visual");
-    const different = getPatternProperties("post-20260811-gallery-visual");
-
-    expect(first).toEqual(repeated);
-    expect(first).not.toEqual(different);
   });
 
   it("maps citations to source order, removes duplicates, and ignores unknown IDs", () => {

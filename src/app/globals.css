@@ -1,24 +1,22 @@
 :root {
-  --color-paper: #fff4dd;
-  --color-surface: #fffdf7;
-  --color-ink: #26201a;
-  --color-muted: #665b4e;
-  --color-line: #b9aa91;
-  --color-accent: #e34c25;
-  --color-accent-soft: #ffdbc9;
-  --color-sun: #ffd84d;
-  --color-rose: #ffb9cc;
-  --color-sky: #a5dcff;
-  --color-focus: #1b5f72;
-  --border-heavy: 2px solid var(--color-ink);
-  --shadow-hard: 5px 5px 0 var(--color-ink);
-  --shadow-hard-sm: 3px 3px 0 var(--color-ink);
-  --radius-card: 0.9rem;
-  --content-width: 1120px;
-  --reading-width: 720px;
+  --color-paper: #fcfbf8;
+  --color-surface: #fff;
+  --color-ink: #161615;
+  --color-muted: #4b4a46;
+  --color-line: #d6d5d0;
+  --color-accent: #a03925;
+  --color-accent-soft: #f5e7da;
+  --color-focus: var(--color-accent);
+  --content-width: 56.25rem;
+  --reading-width: 41.25rem;
+  --gutter: clamp(1.25rem, 5vw, 3rem);
+  --section-gap: clamp(1.75rem, 4vw, 2.5rem);
   --font-mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
-  --font-sans: Pretendard, "Noto Sans KR", "Apple SD Gothic Neo", Inter,
-    system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo",
+    "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif;
+  --headline-size: clamp(2rem, 5.5vw, 3.25rem);
+  --headline-weight: 820;
+  --headline-tracking: -0.05em;
 }
 
 * {
@@ -30,39 +28,38 @@ html {
   color: var(--color-ink);
   font-family: var(--font-sans);
   line-height: 1.6;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   word-break: keep-all;
 }
 
 body {
-  min-width: 320px;
   min-height: 100vh;
   margin: 0;
-  background-color: var(--color-paper);
-  background-image: radial-gradient(rgb(38 32 26 / 9%) 0.7px, transparent 0.7px);
-  background-size: 15px 15px;
 }
 
 a {
   color: inherit;
-  text-decoration-color: var(--color-accent);
-  text-decoration-thickness: 2px;
-  text-underline-offset: 3px;
+  text-underline-offset: 0.2em;
 }
 
 ::selection {
-  background: var(--color-sun);
+  background: #f3dac7;
   color: var(--color-ink);
 }
 
-button,
-a {
-  -webkit-tap-highlight-color: transparent;
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 4px;
 }
 
-:focus-visible {
-  outline: 3px solid var(--color-focus);
-  outline-offset: 4px;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .skip-link {
@@ -71,23 +68,12 @@ a {
   left: 0.75rem;
   z-index: 100;
   padding: 0.65rem 0.9rem;
-  border-radius: 0.5rem;
   background: var(--color-ink);
   color: var(--color-surface);
   font-weight: 700;
   transform: translateY(-180%);
-  transition: transform 150ms ease;
 }
 
 .skip-link:focus {
   transform: translateY(0);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-  }
 }
