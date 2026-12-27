@@ -742,7 +742,18 @@ export async function runDailyPipeline(
   if (journal.run.pipelineVersion !== DAILY_PIPELINE_VERSION) {
     return finish("blocked", now(), "PIPELINE_VERSION_MISMATCH");
   }
+  // A committed publication changes the history used by collect and score.
+  // On the last step there is nothing left to re-execute: only an exact,
+  // independently checked receipt may complete an interrupted publication.
+  const finalStep = journal.run.steps.at(-1);
+  const receiptOnly = acquired.recoveredExpiredLease &&
+    stages.at(-1)?.stage === "publish" &&
+    (finalStep?.status === "running" || finalStep?.status === "succeeded") &&
+    journal.run.steps.slice(0, -1).every((step) => step.status === "succeeded") &&
+    stages.at(-1)?.reconcileInterrupted !== undefined &&
+    stages.at(-1)?.validateOutputReference !== undefined;
   for (const definition of stages) {
+    if (receiptOnly && definition.stage !== "publish") continue;
     const completed = journal.run.steps.find(
       (step) => step.stage === definition.stage && step.status === "succeeded",
     );

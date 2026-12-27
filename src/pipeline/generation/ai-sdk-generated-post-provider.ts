@@ -9,17 +9,14 @@ import {
 
 import { generatedPostSchema } from "../../contracts";
 import type { ModelCallAudit } from "../../contracts";
-import {
-  buildGeneratedPostPrompt,
-  GENERATED_POST_SYSTEM_PROMPT,
-} from "../../prompts/generated-post-v2";
+import { GENERATED_POST_SYSTEM_PROMPT } from "../../prompts/generated-post-v2";
 import { GenerationProviderError } from "./errors";
 import {
   createModelCallAudit,
   estimateModelCost,
   parseGeneratedPost,
   parseModelUsage,
-  validateGenerationRequest,
+  prepareGenerationRequest,
   validateProviderMetadata,
 } from "./generation-support";
 import type {
@@ -61,7 +58,7 @@ export class AiSdkGeneratedPostProvider implements GeneratedPostProvider {
   async generate(
     unsafeRequest: Readonly<GeneratedPostGenerationRequest>,
   ): Promise<GeneratedPostGenerationResult> {
-    const request = validateGenerationRequest(unsafeRequest);
+    const { request, prompt } = prepareGenerationRequest(unsafeRequest);
     const startedAt = this.#now();
     const timeoutSignal = AbortSignal.timeout(request.timeoutMs);
     const abortSignal = request.abortSignal
@@ -73,11 +70,11 @@ export class AiSdkGeneratedPostProvider implements GeneratedPostProvider {
       const result = await generateText({
         model: this.#model,
         instructions: GENERATED_POST_SYSTEM_PROMPT,
-        prompt: buildGeneratedPostPrompt(request),
+        prompt,
         output: Output.object({
           schema: generatedPostSchema,
           name: "generated_post",
-          description: "초등교육 AI·디지털 데일리 뉴스 게시물",
+          description: "AI·디지털 기술의 변화에서 초등 교사에게 질문을 건네는 글",
         }),
         maxOutputTokens: request.maxOutputTokens,
         maxRetries: 0,

@@ -18,6 +18,7 @@ import {
 
 const HTML_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const NO_AI_DIRECTIVE = /\bnoai\b/i;
 
 export type FullTextCollectionErrorCode =
   | "FULL_TEXT_NOT_ALLOWED"
@@ -28,6 +29,7 @@ export type FullTextCollectionErrorCode =
   | "UNSUPPORTED_CONTENT_TYPE"
   | "RESPONSE_TOO_LARGE"
   | "REDIRECT_LIMIT_EXCEEDED"
+  | "INVALID_ARTICLE_METADATA"
   | "ARTICLE_BODY_NOT_FOUND"
   | "SOURCE_UNAVAILABLE"
   | "COLLECTION_TIMEOUT";
@@ -66,7 +68,7 @@ export type FullTextCollectorDependencies = Readonly<{
   userAgent?: string;
 }>;
 
-async function readLimitedBytes(
+export async function readLimitedBytes(
   response: Response,
   maximumBytes: number,
 ): Promise<{ text: string; byteLength: number }> {
@@ -101,6 +103,25 @@ async function readLimitedBytes(
   }
 }
 
+function assertHtmlHeaders(response: Response) {
+  if (NO_AI_DIRECTIVE.test(response.headers.get("x-robots-tag") ?? "")) {
+    throw new FullTextCollectionError("FULL_TEXT_NOT_ALLOWED");
+  }
+  if (/attachment/i.test(response.headers.get("content-disposition") ?? "")) {
+    throw new FullTextCollectionError("UNSUPPORTED_CONTENT_TYPE");
+  }
+}
+
+function loadFullTextHtml(html: string) {
+  const $ = load(html, { xml: false });
+  for (const tag of $('meta[name="robots" i], meta[http-equiv="x-robots-tag" i]')) {
+    if (NO_AI_DIRECTIVE.test($(tag).attr("content") ?? "")) {
+      throw new FullTextCollectionError("FULL_TEXT_NOT_ALLOWED");
+    }
+  }
+  return $;
+}
+
 const NAVER_BODY_ELEMENT_IDS = [
   "dic_area",
   "newsct_article",
@@ -111,7 +132,7 @@ export function extractNaverHostedArticleBodyText(
   html: string,
   maximumCharacters: number,
 ): string {
-  const $ = load(html, { xml: false });
+  const $ = loadFullTextHtml(html);
   const article = NAVER_BODY_ELEMENT_IDS
     .map((id) => $(`#${id}`).first())
     .find((candidate) => candidate.length > 0);
@@ -134,7 +155,7 @@ export function extractNaverHostedArticleBodyText(
   return text;
 }
 
-function rejectGatedHtml(html: string): void {
+export function rejectGatedHtml(html: string): void {
   const lower = html.toLowerCase();
   if (
     /<(?:form)[^>]+(?:login|signin)|로그인\s*(?:후|필요)|회원만\s*이용/.test(lower)
@@ -148,7 +169,7 @@ function rejectGatedHtml(html: string): void {
   }
 }
 
-async function safeFetch(
+export async function fetchFullTextResource(
   urlValue: string,
   policy: FullTextSourcePolicy,
   dependencies: Required<Pick<FullTextCollectorDependencies, "fetch" | "lookup" | "userAgent">>,
@@ -165,6 +186,7 @@ async function safeFetch(
     try {
       response = await dependencies.fetch(safeUrl, {
         method: "GET",
+        cache: "no-store",
         headers: { Accept: accept, "User-Agent": dependencies.userAgent },
         redirect: "manual",
         signal,
@@ -190,6 +212,17 @@ async function safeFetch(
     return { response, finalUrl: safeUrl };
   }
   throw new FullTextCollectionError("REDIRECT_LIMIT_EXCEEDED");
+}
+
+/** Unlike Naver, the reviewed domestic sources require a full 200 text/html response. */
+export async function readReviewedHtml(response: Response, maximumBytes: number, signal: AbortSignal) {
+  assertHtmlHeaders(response);
+  if (response.status !== 200 || !/^text\/html(?:;|$)/i.test(response.headers.get("content-type") ?? "")) {
+    throw new FullTextCollectionError("UNSUPPORTED_CONTENT_TYPE");
+  }
+  const { text, byteLength } = await readLimitedBytes(response, maximumBytes);
+  signal.throwIfAborted();
+  return { $: loadFullTextHtml(text), byteLength };
 }
 
 export async function collectNaverHostedArticleFullText(
@@ -243,7 +276,7 @@ export async function collectNaverHostedArticleFullText(
       throw new FullTextCollectionError("FULL_TEXT_NOT_ALLOWED");
     }
     const robotsUrl = new URL("/robots.txt", hostedArticleUrl.origin).toString();
-    const robotsResponse = await safeFetch(
+    const robotsResponse = await fetchFullTextResource(
       robotsUrl,
       policy,
       required,
@@ -269,21 +302,19 @@ export async function collectNaverHostedArticleFullText(
     ) {
       throw new FullTextCollectionError("ROBOTS_DISALLOWED");
     }
-    const fetched = await safeFetch(
+    const fetched = await fetchFullTextResource(
       hostedArticleUrl.toString(),
       policy,
       required,
       controller.signal,
       "text/html,application/xhtml+xml;q=0.9",
     );
+    assertHtmlHeaders(fetched.response);
     const contentType = fetched.response.headers.get("content-type")
       ?.split(";", 1)[0]
       .trim()
       .toLowerCase();
     if (!contentType || !HTML_CONTENT_TYPES.has(contentType)) {
-      throw new FullTextCollectionError("UNSUPPORTED_CONTENT_TYPE");
-    }
-    if (/attachment/i.test(fetched.response.headers.get("content-disposition") ?? "")) {
       throw new FullTextCollectionError("UNSUPPORTED_CONTENT_TYPE");
     }
     const payload = await readLimitedBytes(fetched.response, policy.maxResponseBytes);

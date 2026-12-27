@@ -18,14 +18,15 @@ const summaryMigration = readFileSync(
 );
 
 describe("Naver News source interval policies", () => {
-  it("registers every configured publisher adapter for one daily attempt", () => {
-    for (const source of createNaverPublisherSources()) {
-      const expected = `('${source.sourceId}', 86400000)`;
-      expect(
-        migration.includes(expected) ||
-          chosunMigration.includes(expected) ||
-          summaryMigration.includes(expected),
-      ).toBe(true);
+  it("preserves both historical sets of daily reservations without reusing their IDs", () => {
+    const historicalDiscovery = migration + chosunMigration;
+    const sources = createNaverPublisherSources();
+    expect(new Set(sources.map((source) => source.publisherGroupId)).size).toBe(13);
+    for (const { publisherGroupId, sourceId } of sources) {
+      expect(historicalDiscovery).toContain(`('naver-news-${publisherGroupId}', 86400000)`);
+      expect(summaryMigration).toContain(`('naver-summary-${publisherGroupId}', 86400000)`);
+      expect(sourceId).toBe(`naver-discovery-v2-${publisherGroupId}`);
+      expect(historicalDiscovery + summaryMigration).not.toContain(`'${sourceId}'`);
     }
   });
 

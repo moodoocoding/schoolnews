@@ -8,6 +8,7 @@ import type {
   SupabaseArticleFullTextRpcName,
   SupabaseArticleFullTextRpcResult,
 } from "../../repositories/supabase-article-full-text.repository";
+import { readRpc, rpcFailure } from "./read-rpc";
 
 const configSchema = z
   .object({
@@ -38,15 +39,31 @@ export function createSupabaseArticleFullTextRpcDataSource(input: {
       functionName: SupabaseArticleFullTextRpcName,
       parameters: Readonly<Record<string, unknown>>,
     ): Promise<SupabaseArticleFullTextRpcResult> {
+      if (
+        functionName === "get_approved_domestic_sources" ||
+        functionName === "get_current_selected_article_full_texts" ||
+        functionName === "get_collected_full_text_availability"
+      ) {
+        return readRpc(
+          (signal) => client.rpc(functionName, parameters).abortSignal(signal),
+          15_000,
+          "STATE_AMBIGUOUS",
+        );
+      }
       const signal = AbortSignal.timeout(15_000);
       try {
         const result = await client.rpc(functionName, parameters).abortSignal(signal);
-        return {
-          data: result.data,
-          error: result.error
-            ? { code: result.error.code, message: result.error.message }
-            : null,
-        };
+        // A raised exception rolls back the insert. Do not treat it as a lost
+        // receipt or forward arbitrary database messages to the pipeline.
+        if (functionName === "persist_article_full_texts" && result.error?.code === "P0001") {
+          const message = result.error.message;
+          const code = message === "FULL_TEXT_PERMISSION_REQUIRED" || message === "INVALID_FULL_TEXT_PAYLOAD"
+            ? message : "P0001";
+          return { data: null, error: { code } };
+        }
+        return result.error
+          ? rpcFailure(result, "STATE_AMBIGUOUS")
+          : { data: result.data, error: null };
       } catch {
         return { data: null, error: { code: "STATE_AMBIGUOUS" } };
       }

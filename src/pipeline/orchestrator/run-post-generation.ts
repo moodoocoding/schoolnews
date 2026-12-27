@@ -1,3 +1,6 @@
+import { z } from "zod";
+import type { EditorialBrief } from "../../contracts/editorial";
+import { buildSemanticReviewPrompt, REVIEW_INSTRUCTIONS } from "./ai-sdk-semantic-evaluator";
 import {
   generationBudgetSchema,
   modelCallAuditSchema,
@@ -12,6 +15,7 @@ import {
 } from "../../contracts";
 import {
   GenerationProviderError,
+  type GeneratedPostGenerationRequest,
   type GeneratedPostProvider,
   type GenerationProviderErrorCode,
 } from "../generation";
@@ -20,7 +24,7 @@ import {
   runSemanticQualityGate,
   validateGeneratedPost,
 } from "../quality";
-import { redactSensitiveContactDetails } from "../../prompts/generated-post-v2";
+import { buildGeneratedPostPrompt, GENERATED_POST_SYSTEM_PROMPT, redactSensitiveContactDetails } from "../../prompts";
 import {
   EMPTY_GENERATION_USAGE,
   canStartModelCall,
@@ -34,16 +38,22 @@ export const POST_GENERATION_PIPELINE_VERSION = "post-generation-v1";
 type EvidencePolicy = TopicCandidate["evidencePolicy"];
 
 export type PostGenerationFailureCode =
+  | "CHECKPOINT_FAILED"
   | "MODEL_PROVIDER_ERROR"
   | "BUDGET_EXCEEDED"
   | "QUALITY_REJECTED";
 
 export interface RunPostGenerationInput {
   provider: GeneratedPostProvider;
+  editorialBrief?: EditorialBrief;
   evidenceItems: readonly EvidenceItem[];
   articleDocuments?: readonly ArticleModelDocument[];
   evidencePolicy: EvidencePolicy;
   budget: GenerationBudget;
+  /** The private editor also reserves remaining capacity before each call. */
+  permitsCall?: (prompt: string, maxOutput: number, usage: GenerationUsage) => boolean;
+  /** Private preview only. After local validation, before spending a review call. */
+  beforeReview?: (post: GeneratedPost, attempt: 1 | 2) => Promise<void>;
   allowAuthoritativeSingleSource?: boolean;
   semanticEvaluator?: PostGenerationSemanticEvaluator;
   abortSignal?: AbortSignal;
@@ -53,6 +63,7 @@ export interface PostGenerationSemanticEvaluator {
   evaluate(input: {
     attemptNumber: 1 | 2;
     post: GeneratedPost;
+    editorialBrief?: EditorialBrief;
     evidenceItems: readonly PostGenerationSemanticEvidence[];
     articleDocuments?: readonly ArticleModelDocument[];
     timeoutMs: number;
@@ -216,8 +227,7 @@ async function validatePost(
     post,
     evidenceItems: input.evidenceItems,
     evidencePolicy: input.evidencePolicy,
-    allowAuthoritativeSingleSource:
-      input.allowAuthoritativeSingleSource ?? false,
+    allowAuthoritativeSingleSource: !input.editorialBrief && input.allowAuthoritativeSingleSource === true,
   });
   const semantic = runSemanticQualityGate({
     post,
@@ -282,6 +292,11 @@ export async function runPostGeneration(
   let lastQuality: QualityResult | null = null;
 
   for (const attemptNumber of [1, 2] as const) {
+    if (attemptNumber === 2 && input.semanticEvaluator && budget.maxModelCalls - usage.modelCalls < 2) {
+      return withheld({
+        qualityResult: lastQuality, audits, attempts, usage, failureCode: "QUALITY_REJECTED",
+      });
+    }
     if (!canStartModelCall(usage, budget)) {
       return withheld({
         qualityResult: lastQuality,
@@ -303,13 +318,12 @@ export async function runPostGeneration(
       });
     }
 
-    let generated: Awaited<ReturnType<GeneratedPostProvider["generate"]>>;
-    try {
-      generated = await input.provider.generate({
+    const request: GeneratedPostGenerationRequest = {
         attemptNumber,
         purpose: attemptNumber === 1 ? "draft" : "revision",
         evidenceItems: input.evidenceItems,
         articleDocuments: input.articleDocuments,
+        editorialBrief: input.editorialBrief,
         revisionReasons:
           attemptNumber === 2 && lastQuality
             ? revisionReasons(lastQuality)
@@ -318,7 +332,26 @@ export async function runPostGeneration(
         maxOutputTokens: remainingOutputTokens,
         maxPhysicalCalls: budget.maxModelCalls - usage.modelCalls,
         abortSignal: input.abortSignal,
+    };
+    // The provider catch below must count ambiguous physical failures. Local
+    // rejection, however, cannot have spent anything (including on revision).
+    try {
+      const prompt = buildGeneratedPostPrompt(request);
+      if (input.permitsCall && !input.permitsCall(
+        GENERATED_POST_SYSTEM_PROMPT + "\n" + prompt, remainingOutputTokens, usage,
+      )) return withheld({
+        qualityResult: lastQuality, audits, attempts, usage, failureCode: "BUDGET_EXCEEDED",
       });
+    } catch (error) {
+      if (!(error instanceof TypeError || error instanceof z.ZodError)) throw error;
+      return withheld({
+        qualityResult: lastQuality, audits, attempts, usage,
+        failureCode: "MODEL_PROVIDER_ERROR", providerErrorCode: "INVALID_GENERATION_INPUT",
+      });
+    }
+    let generated: Awaited<ReturnType<GeneratedPostProvider["generate"]>>;
+    try {
+      generated = await input.provider.generate(request);
       const physicalAudits = generated.audits ?? [generated.audit];
       if (
         physicalAudits.length === 0 ||
@@ -368,7 +401,9 @@ export async function runPostGeneration(
           usage = recordFailedModelCall(usage, null);
         }
       }
-      if (errorAudits.length === 0) usage = recordFailedModelCall(usage, null);
+      if (errorAudits.length === 0 && providerErrorCode(error) !== "INVALID_GENERATION_INPUT") {
+        usage = recordFailedModelCall(usage, null);
+      }
       attempts.push({
         attemptNumber,
         purpose: attemptNumber === 1 ? "draft" : "revision",
@@ -395,6 +430,20 @@ export async function runPostGeneration(
         usage,
         failureCode: "BUDGET_EXCEEDED",
       });
+    }
+
+    // In the private flow the editor has already used one of four calls.
+    // Check the draft locally before spending the last revision/review pair.
+    if (input.editorialBrief && input.semanticEvaluator) {
+      const local = await validatePost(generated.post, input, undefined);
+      if (!local.passed) {
+        lastQuality = local;
+        const privateFailure = local.checks.some((test) => test.type === "public_post_privacy" && !test.passed);
+        if (!privateFailure && attemptNumber === 1 && isRevisable(local)) continue;
+        return withheld({
+          qualityResult: local, audits, attempts, usage, failureCode: "QUALITY_REJECTED",
+        });
+      }
     }
 
     let evaluatorReview: unknown = {
@@ -431,17 +480,42 @@ export async function runPostGeneration(
           failureCode: "BUDGET_EXCEEDED",
         });
       }
-      try {
-        const evaluated = await input.semanticEvaluator.evaluate({
+      const reviewRequest = {
           attemptNumber,
           post: generated.post,
+          editorialBrief: input.editorialBrief,
           evidenceItems: semanticEvidenceView(input.evidenceItems),
           articleDocuments: input.articleDocuments,
           timeoutMs: budget.maxCallSeconds * 1_000,
           maxOutputTokens: evaluatorOutputTokens,
           maxPhysicalCalls: budget.maxModelCalls - usage.modelCalls,
           abortSignal: input.abortSignal,
+      };
+      try {
+        const prompt = buildSemanticReviewPrompt(reviewRequest);
+        if (input.permitsCall && !input.permitsCall(
+          REVIEW_INSTRUCTIONS + "\n" + prompt, evaluatorOutputTokens, usage,
+        )) return withheld({
+          qualityResult: lastQuality, audits, attempts, usage, failureCode: "BUDGET_EXCEEDED",
         });
+      } catch (error) {
+        if (!(error instanceof TypeError || error instanceof z.ZodError)) throw error;
+        return withheld({
+          qualityResult: lastQuality, audits, attempts, usage,
+          failureCode: "MODEL_PROVIDER_ERROR", providerErrorCode: "INVALID_GENERATION_INPUT",
+        });
+      }
+      if (input.editorialBrief && input.beforeReview) {
+        try {
+          await input.beforeReview(structuredClone(generated.post), attemptNumber);
+        } catch {
+          return withheld({
+            qualityResult: lastQuality, audits, attempts, usage, failureCode: "CHECKPOINT_FAILED",
+          });
+        }
+      }
+      try {
+        const evaluated = await input.semanticEvaluator.evaluate(reviewRequest);
         const physicalAudits = evaluated.audits ?? [evaluated.audit];
         if (
           physicalAudits.length === 0 ||
@@ -492,7 +566,7 @@ export async function runPostGeneration(
             usage = recordFailedModelCall(usage, null);
           }
         }
-        if (errorAudits.length === 0)
+        if (errorAudits.length === 0 && providerErrorCode(error) !== "INVALID_GENERATION_INPUT")
           usage = recordFailedModelCall(usage, null);
         attempts.push({
           attemptNumber,

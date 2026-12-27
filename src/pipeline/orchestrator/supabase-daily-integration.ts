@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
+import { MAX_MODEL_ARTICLE_DOCUMENTS } from "../../prompts";
 
 import type {
   ArticleModelDocument,
@@ -12,6 +14,7 @@ import {
 } from "../../contracts";
 import {
   createSupabasePipelineArtifactDescriptor,
+  SupabaseArticleFullTextError,
   SupabaseContentPersistenceError,
   SupabasePipelineWorkspaceRepositoryError,
   type SupabaseContentPersistenceRepository,
@@ -26,6 +29,7 @@ import {
 } from "../../repositories";
 import {
   FallbackGeneratedPostProvider,
+  GenerationProviderError,
   LedgeredGeneratedPostProvider,
   mapPostGenerationForDailyStage,
   type GeneratedPostGenerationRequest,
@@ -52,8 +56,10 @@ import {
 import {
   decidePublicationCadence,
   PUBLICATION_CADENCE_VERSION,
-  type PublicationCadenceMode,
 } from "./publication-cadence";
+import {
+  selectWithFullText, type DailyTextAcquisition, type DailyTopicAssessment,
+} from "./daily-full-text";
 import {
   POST_GENERATION_PIPELINE_VERSION,
   runPostGeneration,
@@ -160,10 +166,13 @@ export interface CreateSupabaseDailyStagesOptions {
   previousPostTitles?: readonly string[];
   previousContentFingerprints?: readonly string[];
   latestPublicationDateKst?: string | null;
-  forceCadenceBootstrap?: boolean;
-  /** Defaults to "quality_gated" -- see PublicationCadenceMode for what "daily_force" changes. */
-  cadenceMode?: PublicationCadenceMode;
-  editorialMaterials?: Pick<SupabaseEditorialMaterialsRepository, "getRolling">;
+  editorialMaterials?: Pick<SupabaseEditorialMaterialsRepository, "getRolling"> &
+    Partial<Pick<SupabaseEditorialMaterialsRepository, "getExistingArticleIds">>;
+  /** A discovery or historical registry entry never grants current model rights. */
+  approvedSourceIds?: ReadonlySet<string>;
+  /** Only the authenticated live path acquires new originals. Other callers use preloaded fixtures. */
+  fullTextAcquisition?: DailyTextAcquisition;
+  onAssessment?: (assessment: DailyTopicAssessment) => void;
 }
 
 export interface RunSupabaseDailyPipelineOptions
@@ -353,6 +362,7 @@ function carryRollingMaterials(
     evidenceItems: Readonly<NewsIngestionResult["evidenceItems"]>;
   }>,
   allowedSourceIds: ReadonlySet<string>,
+  olderMatches: ReadonlySet<string>,
 ): NewsIngestionResult {
   const carriedArticles = historical.articles.filter((article) =>
     allowedSourceIds.has(article.sourceId),
@@ -363,8 +373,14 @@ function carryRollingMaterials(
   // A provider may correct punctuation or refresh its summary after the first
   // collection. Prefer the already persisted snapshot while it remains in the
   // seven-day editorial window so existing evidence lineage stays immutable.
-  const currentArticles = result.articles.filter(
-    (article) => !carriedArticleIds.has(article.articleId),
+  // Inactive sources cannot provide evidence, but their immutable rows still
+  // own these database identities (notably the old Naver summary registry).
+  const storedIds = new Set(historical.articles.map((article) => article.articleId));
+  const storedUrls = new Set(historical.articles.map((article) => article.canonicalUrlHash));
+  const storedFingerprints = new Set(historical.articles.map((article) => article.contentFingerprint));
+  const currentArticles = result.articles.filter((article) =>
+    !olderMatches.has(article.articleId) && !storedIds.has(article.articleId) && !storedUrls.has(article.canonicalUrlHash) &&
+    !storedFingerprints.has(article.contentFingerprint),
   );
   const currentArticleIds = new Set(
     currentArticles.map((article) => article.articleId),
@@ -430,32 +446,6 @@ function restrictToRollingEditorialWindow(
   };
 }
 
-function historicalFallbackResult(input: {
-  failedResult: Readonly<NewsIngestionResult>;
-  historical: Readonly<{
-    articles: Readonly<NewsIngestionResult["articles"]>;
-    evidenceItems: Readonly<NewsIngestionResult["evidenceItems"]>;
-  }>;
-}): NewsIngestionResult {
-  return {
-    ...structuredClone(input.failedResult),
-    // Network/source availability failures remain observable in outcomes, but
-    // they do not discard already persisted, still-valid editorial material.
-    status: "partial",
-    carriedCount: input.historical.articles.length,
-    // Carried articles were stored by earlier runs, so this run inserted
-    // nothing. storage describes only this run's upserts and must stay
-    // consistent with deduplicatedCount, which is zero when every source failed.
-    storage: {
-      insertedCount: 0,
-      duplicateCount: 0,
-      totalCount: 0,
-    },
-    articles: [...structuredClone(input.historical.articles)],
-    evidenceItems: [...structuredClone(input.historical.evidenceItems)],
-    candidates: [],
-  };
-}
 
 function topicTitle(
   articles: readonly { articleId: string; title: string; publishedAt: string }[],
@@ -516,6 +506,7 @@ function validateOptions(options: Readonly<CreateSupabaseDailyStagesOptions>) {
  */
 export function createSupabaseDailyStages(
   options: Readonly<CreateSupabaseDailyStagesOptions>,
+  maxRunSeconds = 900,
 ): DailyStageDefinition[] {
   validateOptions(options);
   const parsedSources = options.sources.map((source) =>
@@ -539,6 +530,12 @@ export function createSupabaseDailyStages(
   const previousContentFingerprints = [
     ...(options.previousContentFingerprints ?? []),
   ].sort();
+  // Network acquisition is opt-in per source. An omitted allowlist must not
+  // silently turn the complete discovery registry into collection targets.
+  const approved = options.approvedSourceIds ?? (options.fullTextAcquisition ? new Set<string>() : undefined);
+  const disruptedReader = (outcome: NewsIngestionResult["outcomes"][number]) =>
+    approved?.has(outcome.sourceId) && (outcome.status === "failed" ||
+      outcome.issues.some(issue => issue.code === "SOURCE_UNAVAILABLE" || issue.code === "COLLECTION_TIMEOUT"));
   const collectConfigurationFingerprint = fingerprint({
     version: SUPABASE_DAILY_INTEGRATION_VERSION,
     collectionConfigurationId:
@@ -549,11 +546,11 @@ export function createSupabaseDailyStages(
   });
   const scoreConfigurationFingerprint = fingerprint({
     version: DAILY_TOPIC_SELECTION_VERSION,
+    approvedSourceIds: approved ? [...approved].sort() : null,
     editorialSourceDateVersion: EDITORIAL_SOURCE_DATE_VERSION,
     publicationCadenceVersion: PUBLICATION_CADENCE_VERSION,
     latestPublicationDateKst: options.latestPublicationDateKst ?? null,
-    forceCadenceBootstrap: options.forceCadenceBootstrap === true,
-    cadenceMode: options.cadenceMode ?? "quality_gated",
+    acquisition: options.fullTextAcquisition?.configurationId ?? null,
     sources,
     previousPostTitles,
     previousContentFingerprints,
@@ -624,6 +621,21 @@ export function createSupabaseDailyStages(
             windowDays: EDITORIAL_ROLLING_WINDOW_DAYS,
           })
         : { articles: [], evidenceItems: [] };
+      const activeSourceIds = new Set(sources.map((source) => source.sourceId));
+      const interrupted = result.outcomes.filter(disruptedReader);
+      if (result.status !== "failed" && interrupted.length) {
+        // Search hits are discovery metadata, not a replacement for failed full-text readers.
+        const usingHistory = historical.articles.some(item => approved?.has(item.sourceId));
+        console.error(JSON.stringify({
+          event: "COLLECTION_OUTAGE", stage: "collect", runId: context.runId, runDate: context.runDate,
+          failedSourceIds: interrupted.map(outcome => outcome.sourceId),
+          reasons: [...new Set(interrupted.flatMap(outcome => outcome.issues.map(issue => issue.code)))],
+          usingHistory, action: "CHECK_SOURCE_AVAILABILITY",
+        }));
+        const survivingReader = result.outcomes.some(outcome =>
+          approved?.has(outcome.sourceId) && outcome.status !== "failed");
+        if (!usingHistory && !survivingReader) throw new DailyStepError("SOURCE_UNAVAILABLE", false);
+      }
       if (result.status === "failed") {
         const issues = result.outcomes.flatMap((outcome) => outcome.issues);
         const unavailableOnly =
@@ -633,7 +645,7 @@ export function createSupabaseDailyStages(
               issue.code === "COLLECTION_TIMEOUT" ||
               issue.code === "SOURCE_UNAVAILABLE",
           );
-        if (!unavailableOnly || historical.articles.length === 0) {
+        if (!unavailableOnly || !historical.articles.some((item) => activeSourceIds.has(item.sourceId))) {
           throw new DailyStepError(
             issues.some((issue) => issue.code === "COLLECTION_TIMEOUT")
               ? "COLLECTION_TIMEOUT"
@@ -643,7 +655,15 @@ export function createSupabaseDailyStages(
             false,
           );
         }
-        result = historicalFallbackResult({ failedResult: result, historical });
+        // Historical evidence can keep evaluation running, but it must not
+        // turn a complete outage into a silent "no eligible topic" day.
+        console.error(JSON.stringify({
+          event: "COLLECTION_OUTAGE", stage: "collect", runId: context.runId, runDate: context.runDate,
+          failedSourceIds: result.outcomes.map((outcome) => outcome.sourceId),
+          reasons: [...new Set(issues.map((issue) => issue.code))],
+          usingHistory: true, action: "CHECK_SOURCE_AVAILABILITY",
+        }));
+        result = { ...result, status: "partial" as const, articles: [], evidenceItems: [], candidates: [] };
       } else {
         result = restrictToRollingEditorialWindow(result, context.runDate);
       }
@@ -655,7 +675,6 @@ export function createSupabaseDailyStages(
       const evidenceArticleIds = new Set(
         historical.evidenceItems.map((item) => item.articleId),
       );
-      const activeSourceIds = new Set(sources.map((source) => source.sourceId));
       const staleEvidenceSourceIds = new Set(
         historical.articles
           .filter(
@@ -668,18 +687,20 @@ export function createSupabaseDailyStages(
       if (staleEvidenceSourceIds.size > 0) {
         console.error(
           "daily_collect_stale_evidence_source",
+          context.runId,
           [...staleEvidenceSourceIds].join(","),
         );
       }
-      const resultWithHistory =
-        result.carriedCount === historical.articles.length &&
-        result.articles.length === historical.articles.length
-          ? result
-          : carryRollingMaterials(
-              result,
-              historical,
-              new Set(sources.map((source) => source.sourceId)),
-            );
+      const olderMatches = new Set<string>();
+      if (result.articles.length && options.editorialMaterials?.getExistingArticleIds) {
+        try {
+          const ids = await options.editorialMaterials.getExistingArticleIds(result.articles);
+          for (const id of ids) olderMatches.add(id);
+        } catch {
+          throw new DailyStepError("SOURCE_UNAVAILABLE", false);
+        }
+      }
+      const resultWithHistory = carryRollingMaterials(result, historical, activeSourceIds, olderMatches);
       const writeInput = {
         runId: context.runId,
         stage: "collect" as const,
@@ -751,9 +772,9 @@ export function createSupabaseDailyStages(
     },
     retryPolicy: {
       maxAttempts: 2,
-      initialDelayMs: 0,
-      multiplier: 1,
-      maxDelayMs: 0,
+      initialDelayMs: 500,
+      multiplier: 2,
+      maxDelayMs: 1_000,
       timeoutMs: 60_000,
     },
     validateOutputReference: async (reference, _signal, context) => {
@@ -778,6 +799,14 @@ export function createSupabaseDailyStages(
       }
       const parents = [collected.outputReference];
       const expectedInput = inputFingerprint(scoreConfigurationFingerprint, parents);
+      const cadence = decidePublicationCadence({
+        runDate: context.runDate,
+        latestPublicationDateKst: options.latestPublicationDateKst ?? null,
+      });
+      // Even when recovering an older score, a partial outage without a
+      // selectable pair is not proof of an uneventful day.
+      const disrupted = cadence.reason !== "already_published" &&
+        collected.artifact.value.outcomes.some(disruptedReader);
       const existing = await exactStoredLineage({
         workspace: options.workspace,
         runId: context.runId,
@@ -789,6 +818,9 @@ export function createSupabaseDailyStages(
       if (existing) {
         if (existing.artifact.kind !== "topic_selection") {
           throw new DailyStepError("INVALID_SOURCE_DATA", false);
+        }
+        if (existing.artifact.value.outcome === "none" && disrupted) {
+          throw new DailyStepError("SOURCE_UNAVAILABLE", false);
         }
         verifiedArtifactReferences.add(existing.outputReference);
         return existing.artifact.value.outcome === "none"
@@ -807,26 +839,36 @@ export function createSupabaseDailyStages(
             };
       }
 
-      const cadence = decidePublicationCadence({
-        runDate: context.runDate,
-        latestPublicationDateKst: options.latestPublicationDateKst ?? null,
-        forceBootstrap: options.forceCadenceBootstrap,
-        mode: options.cadenceMode,
-      });
       const editorialMaterials = selectEditorialWindowMaterials({
         runDate: context.runDate,
         windowDays: cadence.candidateWindowDays,
         articles: collected.artifact.value.articles,
         evidenceItems: collected.artifact.value.evidenceItems,
       });
-      const selection = selectDailyTopic({
-        articles: editorialMaterials.articles,
-        evidenceItems: editorialMaterials.evidenceItems,
+      const selectionInput = {
+        runDate: context.runDate,
+        articles: editorialMaterials.articles.filter((item) => !approved || approved.has(item.sourceId)),
+        evidenceItems: editorialMaterials.evidenceItems.filter((item) => !approved || approved.has(item.sourceId)),
         sources,
         previousPostTitles,
         previousContentFingerprints,
         publicationMode: cadence.forceBestCandidate ? "deadline" : "immediate",
-      });
+      } as const;
+      const selection = cadence.reason === "already_published"
+        ? selectDailyTopic({ ...selectionInput, articles: [] })
+        : options.fullTextAcquisition && options.executionMode !== "dry_run"
+          ? await selectWithFullText({
+              input: selectionInput, acquisition: options.fullTextAcquisition,
+              authority: { ...authority(context), collectOutputReference: collected.outputReference },
+              signal: context.signal, windowDays: cadence.candidateWindowDays,
+              windowCount: editorialMaterials.articles.length,
+              onAssessment: options.onAssessment,
+            })
+          : selectDailyTopic(selectionInput);
+      context.signal.throwIfAborted();
+      if (selection.status === "none" && disrupted) {
+        throw new DailyStepError("SOURCE_UNAVAILABLE", false);
+      }
       const artifact: SupabasePipelineWorkspaceArtifact =
         selection.status === "none"
           ? {
@@ -988,6 +1030,9 @@ export function createSupabaseDailyStages(
       maxDelayMs: 0,
       timeoutMs: Math.min(
         900_000,
+        // The default lease is derived from the longest stage. A slower
+        // individual model must not reserve more than the whole run.
+        maxRunSeconds * 1_000,
         Math.max(
           5_000,
           generation.budget.maxCallSeconds *
@@ -1048,27 +1093,59 @@ export function createSupabaseDailyStages(
       let postGeneration = storedResult?.value;
       if (!postGeneration) {
         const evidenceItems = selected.artifact.value.evidenceItems;
-        const usesOnlyApiSummaries = evidenceItems.every(
-          (item) => item.locator === "뉴스 검색 API 요약",
-        );
-        const fullTexts = usesOnlyApiSummaries
-          ? []
-          : await generation.articleFullText!.getSelected({
-              ...authority(context),
-              scoreOutputReference: selected.outputReference,
-              evidenceIds: evidenceItems.map((item) => item.evidenceId),
-              articleIds: evidenceItems.map((item) => item.articleId),
-            });
-        const articleDocuments = generation.buildArticleDocuments!({
-          evidenceItems,
-          fullTexts,
-          sources,
-        });
+        if (evidenceItems.length > MAX_MODEL_ARTICLE_DOCUMENTS ||
+            evidenceItems.some((item) => item.locator === "뉴스 검색 API 요약")) {
+          throw new DailyStepError("INVALID_SOURCE_DATA", false, { usage: EMPTY_USAGE });
+        }
+        const readCurrent = async () => {
+          const fullTexts = await generation.articleFullText!.getSelected({
+            ...authority(context),
+            scoreOutputReference: selected.outputReference,
+            evidenceIds: evidenceItems.map((item) => item.evidenceId),
+            articleIds: evidenceItems.map((item) => item.articleId),
+          });
+          // A resumed score does not imply that a rolling page still permits reuse.
+          const isCurrent = options.fullTextAcquisition?.isCurrent;
+          if (isCurrent) for (const text of fullTexts) {
+            const evidence = evidenceItems.find(item => item.articleId === text.articleId);
+            if (!evidence || !await isCurrent(evidence, text.bodySha256, context.signal)) {
+              throw new SupabaseArticleFullTextError("PERMISSION_DENIED");
+            }
+          }
+          return generation.buildArticleDocuments!({ evidenceItems, fullTexts, sources });
+        };
+        let articleDocuments: ArticleModelDocument[];
+        try {
+          articleDocuments = await readCurrent();
+        } catch (error) {
+          // No ledger reservation or provider call can have happened during this read.
+          const invalid = error instanceof z.ZodError || error instanceof TypeError ||
+            (error instanceof SupabaseArticleFullTextError && error.code === "INVALID_INPUT");
+          throw new DailyStepError(invalid ? "INVALID_SOURCE_DATA" : "SOURCE_UNAVAILABLE",
+            false, { usage: EMPTY_USAGE });
+        }
         const invocationAuthority = authority(context);
+        // The initial fenced read authorizes only the first route. Re-check
+        // every later ledger reservation, including revisions and fallbacks.
+        let first = true;
+        const confirmSources = async () => {
+          if (first) {
+            first = false;
+            return;
+          }
+          try {
+            const current = await readCurrent();
+            if (current.length !== articleDocuments.length || current.some((doc, i) =>
+              doc.contentHash !== articleDocuments[i].contentHash ||
+              doc.evidenceId !== articleDocuments[i].evidenceId)) throw new Error("SOURCE_CHANGED");
+          } catch {
+            throw new GenerationProviderError("INVALID_GENERATION_INPUT");
+          }
+        };
         const provider = new FallbackGeneratedPostProvider(
           generation.generatedRoutes.map(
-            (route, index) =>
-              new LedgeredGeneratedPostProvider({
+            (route, index) => {
+              const ledgered = new LedgeredGeneratedPostProvider({
                 provider: route.provider,
                 ledger: generation.ledger,
                 authority: invocationAuthority,
@@ -1077,13 +1154,18 @@ export function createSupabaseDailyStages(
                 scoreOutputReference: selected.outputReference,
                 reservation: route.reservation,
                 promptVersion: route.promptVersion,
-              }),
+              });
+              return { generate: async (request: GenerationRequest) => {
+                await confirmSources();
+                return ledgered.generate(request);
+              } };
+            },
           ),
         );
         const semanticEvaluator = new FallbackSemanticEvaluator(
           generation.semanticRoutes.map(
-            (route, index) =>
-              new LedgeredSemanticEvaluator({
+            (route, index) => {
+              const ledgered = new LedgeredSemanticEvaluator({
                 evaluator: route.evaluator,
                 ledger: generation.ledger,
                 authority: invocationAuthority,
@@ -1093,7 +1175,12 @@ export function createSupabaseDailyStages(
                 scoreOutputReference: selected.outputReference,
                 reservation: route.reservation,
                 promptVersion: route.promptVersion,
-              }),
+              });
+              return { evaluate: async (request: SemanticRequest) => {
+                await confirmSources();
+                return ledgered.evaluate(request);
+              } };
+            },
           ),
         );
         postGeneration = await runPostGeneration({
@@ -1197,7 +1284,7 @@ export function createSupabaseDailyStages(
 export async function runSupabaseDailyPipeline(
   options: Readonly<RunSupabaseDailyPipelineOptions>,
 ) {
-  const stages = createSupabaseDailyStages(options);
+  const stages = createSupabaseDailyStages(options, options.limits.maxRunSeconds);
   const minimumLeaseDurationMs = Math.max(
     ...stages.map((stage) => stage.retryPolicy.timeoutMs + 1_000),
     ...stages.map((stage) => stage.retryPolicy.maxDelayMs + 1_000),

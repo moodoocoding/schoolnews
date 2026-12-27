@@ -107,6 +107,7 @@ export function createSemanticReviewRequestFingerprint(input: {
         promptVersion: input.promptVersion,
         attemptNumber: input.request.attemptNumber,
         post: input.request.post,
+        editorialBrief: input.request.editorialBrief,
         evidenceItems: input.request.evidenceItems,
         articleDocuments: input.request.articleDocuments?.map((document) => ({
           documentId: document.documentId,

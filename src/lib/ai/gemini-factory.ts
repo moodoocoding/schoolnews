@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createGoogle } from "@ai-sdk/google";
+import { buildSemanticReviewPrompt, REVIEW_INSTRUCTIONS } from "../../pipeline/orchestrator/ai-sdk-semantic-evaluator";
 import type { LanguageModel } from "ai";
 
 import type { ModelUsage } from "../../contracts";
@@ -95,7 +96,7 @@ function paidTierUpperBound(inputTokens: number, outputTokens: number): number {
   );
 }
 
-function reservationForPayload(
+export function reservationForPayload(
   payload: string,
   maxOutputTokens: number,
 ): ModelInvocationReservation {
@@ -131,15 +132,11 @@ export function reserveGeminiGeneratedPostRequest(
 export function reserveGeminiSemanticReviewRequest(
   request: Readonly<SemanticRequest>,
 ): ModelInvocationReservation {
-  const payload = JSON.stringify({
-    post: request.post,
-    evidence: request.evidenceItems,
-    articleDocuments: request.articleDocuments,
-  });
+  const payload = REVIEW_INSTRUCTIONS + "\n" + buildSemanticReviewPrompt(request);
   return reservationForPayload(payload, request.maxOutputTokens);
 }
 
-function conservativePaidTierEstimator(usage: Readonly<ModelUsage>): number {
+export function conservativePaidTierEstimator(usage: Readonly<ModelUsage>): number {
   return paidTierUpperBound(usage.inputTokens, usage.outputTokens);
 }
 

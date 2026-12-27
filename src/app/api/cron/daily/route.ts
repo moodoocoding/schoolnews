@@ -18,7 +18,21 @@ export async function GET(request: Request): Promise<Response> {
       { status: 401, headers: { "cache-control": "no-store" } },
     );
   }
+  try {
+    return await runAuthenticated(request);
+  } catch {
+    // Environment parsing, history or lease errors may carry private values.
+    console.error(JSON.stringify({
+      event: "AUTOMATION_FAILED", stage: "run", action: "CHECK_CONFIGURATION_AND_RUN_STORE",
+    }));
+    return Response.json(
+      { ok: false, code: "AUTOMATION_FAILED" },
+      { status: 503, headers: { "cache-control": "no-store" } },
+    );
+  }
+}
 
+async function runAuthenticated(request: Request): Promise<Response> {
   // Import only after authentication so an unauthenticated request cannot
   // initialize database or model clients.
   const [{ parseEnvironment }, { runConfiguredSupabaseAutomation }] =
@@ -45,25 +59,26 @@ export async function GET(request: Request): Promise<Response> {
       { headers: { "cache-control": "no-store" } },
     );
   }
-  const successfulStatus = new Set([
+  const completed = new Set([
     "succeeded",
     "succeeded_without_publish",
     "published_with_warning",
   ]).has(result.journal.run.status);
   return Response.json(
     {
-      ok: successfulStatus,
+      ok: completed && !result.missedDeadline,
       status: result.status,
       runId: result.journal.run.runId,
       runDate: result.journal.run.runDate,
       runStatus: result.journal.run.status,
       terminalReason: result.journal.terminalReason,
-      published: result.journal.run.steps.some(
-        (step) => step.stage === "publish" && step.status === "succeeded",
-      ),
+      missedDeadline: result.missedDeadline,
+      reason: result.reason,
+      assessment: result.assessment,
+      published: result.published,
     },
     {
-      status: successfulStatus ? 200 : 500,
+      status: !completed ? 500 : result.missedDeadline ? 503 : 200,
       headers: { "cache-control": "no-store" },
     },
   );

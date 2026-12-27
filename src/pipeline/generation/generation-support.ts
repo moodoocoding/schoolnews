@@ -1,22 +1,16 @@
 import {
-  articleModelDocumentSchema,
-  evidenceItemSchema,
   generatedPostSchema,
-  generationPurposeSchema,
   identifierSchema,
   modelCallAuditSchema,
   modelUsageSchema,
-  type EvidenceItem,
-  type ArticleModelDocument,
   type GeneratedPost,
   type ModelCallAudit,
   type ModelUsage,
 } from "../../contracts";
-import { GENERATED_POST_PROMPT_VERSION } from "../../prompts/generated-post-v2";
 import {
-  assertArticleDocumentsSafeForModel,
-  assertEvidenceSafeForModel,
-} from "../../prompts/prompt-data-safety";
+  GENERATED_POST_PROMPT_VERSION,
+  prepareGeneratedPostPrompt,
+} from "../../prompts/generated-post-v2";
 import { GenerationProviderError } from "./errors";
 import type {
   GeneratedPostGenerationRequest,
@@ -45,7 +39,12 @@ export function validateProviderMetadata(
 export function validateGenerationRequest(
   request: Readonly<GeneratedPostGenerationRequest>,
 ): GeneratedPostGenerationRequest {
-  const purpose = generationPurposeSchema.safeParse(request.purpose);
+  return prepareGenerationRequest(request).request;
+}
+
+export function prepareGenerationRequest(
+  request: Readonly<GeneratedPostGenerationRequest>,
+) {
   const expectedAttempt = request.purpose === "draft" ? 1 : 2;
   const validLimits =
     Number.isInteger(request.timeoutMs) &&
@@ -57,98 +56,31 @@ export function validateGenerationRequest(
       (Number.isInteger(request.maxPhysicalCalls) &&
         request.maxPhysicalCalls >= 1 &&
         request.maxPhysicalCalls <= 4));
-  const evidenceItems: EvidenceItem[] = [];
-  const articleDocuments: ArticleModelDocument[] = [];
-
-  for (const item of request.evidenceItems ?? []) {
-    const parsed = evidenceItemSchema.safeParse(item);
-    if (!parsed.success) {
-      throw new GenerationProviderError("INVALID_GENERATION_INPUT");
-    }
-    evidenceItems.push(parsed.data);
-  }
-
-  for (const document of request.articleDocuments ?? []) {
-    const parsed = articleModelDocumentSchema.safeParse(document);
-    if (!parsed.success) {
-      throw new GenerationProviderError("INVALID_GENERATION_INPUT");
-    }
-    articleDocuments.push(parsed.data);
-  }
-
-  const evidenceIds = evidenceItems.map((item) => item.evidenceId);
-  const hasDuplicateEvidenceId =
-    new Set(evidenceIds).size !== evidenceIds.length;
-  const documentIds = articleDocuments.map((document) => document.documentId);
-  const documentEvidenceIds = articleDocuments.map(
-    (document) => document.evidenceId,
-  );
-  const evidenceCatalog = new Set(evidenceIds);
-  const documentEvidenceCatalog = new Set(documentEvidenceIds);
-  const hasInvalidDocuments =
-    articleDocuments.length === 0 ||
-    new Set(documentIds).size !== documentIds.length ||
-    documentEvidenceCatalog.size !== documentEvidenceIds.length ||
-    articleDocuments.some(
-      (document) =>
-        !evidenceCatalog.has(document.evidenceId) ||
-        evidenceItems.find((item) => item.evidenceId === document.evidenceId)
-          ?.articleId !== document.articleId,
-    ) ||
-    evidenceItems.some(
-      (item) => !documentEvidenceCatalog.has(item.evidenceId),
-    );
-  const revisionReasons = Array.isArray(request.revisionReasons)
-    ? request.revisionReasons.map((reason) =>
-        typeof reason === "string" ? reason.trim() : "",
-      )
-    : request.revisionReasons;
-  const validRevisionReasons =
-    request.purpose === "revision"
-      ? Array.isArray(revisionReasons) &&
-        revisionReasons.length >= 1 &&
-        revisionReasons.length <= 20 &&
-        revisionReasons.every(
-          (reason) => reason.length >= 1 && reason.length <= 500,
-        )
-      : request.revisionReasons == null;
-
-  if (
-    !purpose.success ||
-    request.attemptNumber !== expectedAttempt ||
-    !validLimits ||
-    evidenceItems.length === 0 ||
-    hasDuplicateEvidenceId ||
-    hasInvalidDocuments ||
-    !validRevisionReasons
-  ) {
+  if (request.attemptNumber !== expectedAttempt || !validLimits) {
     throw new GenerationProviderError("INVALID_GENERATION_INPUT");
   }
 
+  let prepared: ReturnType<typeof prepareGeneratedPostPrompt>;
   try {
-    assertEvidenceSafeForModel(evidenceItems);
-    assertArticleDocumentsSafeForModel(articleDocuments, evidenceItems);
-  } catch (error) {
-    throw new GenerationProviderError("INVALID_GENERATION_INPUT", {
-      cause: error,
-    });
+    prepared = prepareGeneratedPostPrompt(request);
+  } catch {
+    // Do not attach raw schema failures: fields may include private input.
+    throw new GenerationProviderError("INVALID_GENERATION_INPUT");
   }
 
   if (request.abortSignal?.aborted) {
     throw new GenerationProviderError("PROVIDER_ABORTED");
   }
 
-  return {
+  const validatedRequest: GeneratedPostGenerationRequest = {
     attemptNumber: request.attemptNumber,
-    purpose: purpose.data,
-    evidenceItems,
-    articleDocuments,
-    revisionReasons: revisionReasons ?? null,
+    ...prepared.data,
     timeoutMs: request.timeoutMs,
     maxOutputTokens: request.maxOutputTokens,
     maxPhysicalCalls: request.maxPhysicalCalls ?? 1,
     abortSignal: request.abortSignal,
   };
+  return { request: validatedRequest, prompt: prepared.prompt };
 }
 
 export function parseGeneratedPost(output: unknown): GeneratedPost {

@@ -10,8 +10,11 @@ import {
   type QualityResult,
   type TopicCandidate,
 } from "../../contracts";
+import { assertPublicPostSafe } from "../../prompts/prompt-data-safety";
+import { inspectEditorialQuestions } from "./editorial-questions";
+import { hasIndependentEventPair } from "./event-evidence";
 
-export const GENERATED_POST_QUALITY_VERSION = "generated-post-quality-v2";
+export const GENERATED_POST_QUALITY_VERSION = "generated-post-quality-v5";
 
 const CONTENT_LIMITS = {
   title: 36,
@@ -149,6 +152,28 @@ function checkEvidenceLinks(
     );
     blockingReasons.push("UNSUPPORTED_CLAIM");
   }
+  const misusedBackground = post.claims.some((claim) =>
+    claim.evidenceRefs.some((reference) =>
+      catalog.get(reference.evidenceId)?.sourceRole === "supporting" &&
+      (reference.support === "direct" || claim.kind === "fact"),
+    ),
+  );
+  if (misusedBackground) {
+    reasons.push("배경 자료는 맥락이나 해석에만 연결하고 사건의 직접 근거로 쓸 수 없습니다.");
+    blockingReasons.push("UNSUPPORTED_CLAIM");
+  }
+  const openingClaims = new Set(post.body[0].sentences.flatMap((s) => s.claimIds));
+  const opensWithEvidence = post.claims.some((claim) =>
+    openingClaims.has(claim.claimId) && claim.kind === "fact" &&
+    claim.evidenceRefs.some(({ evidenceId, support }) => {
+      const evidence = catalog.get(evidenceId);
+      return support === "direct" && evidence && evidence.sourceRole !== "supporting";
+    }),
+  );
+  if (!opensWithEvidence) {
+    reasons.push("첫 문단에는 사건 원문으로 직접 확인한 변화가 사실 주장으로 연결되어야 합니다.");
+    blockingReasons.push("UNSUPPORTED_CLAIM");
+  }
 
   const claimedSet = new Set(claimEvidenceIds);
   const usedSet = new Set(post.usedEvidenceIds);
@@ -246,35 +271,23 @@ function checkSourceIndependence(
   usedEvidence: readonly EvidenceItem[],
   allowAuthoritativeSingleSource: boolean,
 ): QualityCheck {
-  const publisherGroups = new Set(
-    usedEvidence.map((evidence) => evidence.publisherGroupId),
-  );
-  const provenanceGroups = new Set(
-    usedEvidence.map((evidence) => evidence.provenanceGroupKey),
-  );
-  const primaryItems = usedEvidence.filter(
-    (evidence) => evidence.sourceRole === "primary" && evidence.sourceType === "primary",
-  );
-  const independentItems = usedEvidence.filter(
-    (evidence) => evidence.sourceRole === "independent",
-  );
-
   let passed = false;
   let reason = "";
 
-  if (policy === "primary_plus_independent") {
-    passed = primaryItems.some((primary) =>
-      independentItems.some(
-        (independent) =>
-          independent.publisherGroupId !== primary.publisherGroupId &&
-          independent.provenanceGroupKey !== primary.provenanceGroupKey,
-      ),
-    );
-    reason = "서로 다른 원출처의 공식 1차 자료와 독립 기관·연구·보도가 필요합니다.";
-  } else if (policy === "two_independent_sources") {
-    passed = publisherGroups.size >= 2 && provenanceGroups.size >= 2;
-    reason = "소유·원출처가 서로 다른 신뢰 출처가 2개 이상 필요합니다.";
-  } else {
+  if (policy === "primary_plus_independent" || policy === "two_independent_sources") {
+    // Listing a second source in a summary or interpretation cannot establish
+    // independent coverage of the event described in the body.
+    const bodyClaims = new Set(post.body.flatMap((p) => p.sentences.flatMap((s) => s.claimIds)));
+    const directIds = new Set(post.claims
+      .filter((claim) => bodyClaims.has(claim.claimId) && claim.kind !== "interpretation")
+      .flatMap((claim) => claim.evidenceRefs.filter((ref) => ref.support === "direct"))
+      .map((ref) => ref.evidenceId));
+    passed = hasIndependentEventPair(usedEvidence.filter((item) => directIds.has(item.evidenceId)), policy);
+    reason = policy === "primary_plus_independent"
+      ? "본문의 사실·맥락에 공식 1차 자료와 별도 원출처의 취재·연구를 각각 직접 연결해야 합니다."
+      : "본문의 사실·맥락에 소유·원출처가 서로 다른 독립 사건 근거를 두 건 이상 직접 연결해야 합니다.";
+  } else if (policy === "authoritative_single_source") {
+    // Only the explicit legacy policy can authorize a single source.
     const hasOnlyDirectFactClaims = post.claims.every(
       (claim) =>
         claim.kind === "fact" &&
@@ -283,16 +296,22 @@ function checkSourceIndependence(
     );
     passed =
       allowAuthoritativeSingleSource &&
-      primaryItems.length > 0 &&
-      primaryItems.every(
-        (evidence) => evidence.authority === "public_authority_direct_fact",
+      usedEvidence.length > 0 &&
+      usedEvidence.every(
+        (evidence) =>
+          evidence.sourceRole === "primary" &&
+          evidence.sourceType === "primary" &&
+          evidence.authority === "public_authority_direct_fact" &&
+          evidence.sourceId === usedEvidence[0].sourceId &&
+          evidence.publisherGroupId === usedEvidence[0].publisherGroupId &&
+          evidence.provenanceGroupKey === usedEvidence[0].provenanceGroupKey,
       ) &&
-      publisherGroups.size === 1 &&
-      provenanceGroups.size === 1 &&
       hasOnlyDirectFactClaims;
     reason = allowAuthoritativeSingleSource
       ? "단일 출처 예외는 권한 있는 공식 1차 자료의 직접 근거가 연결된 단순 사실 주장에만 적용할 수 있습니다."
       : "단일 출처 예외가 명시적으로 승인되지 않았습니다.";
+  } else {
+    reason = "알 수 없는 근거 정책입니다.";
   }
 
   return check("source_independence", passed, passed ? [] : [reason]);
@@ -326,6 +345,17 @@ export function validateGeneratedPost(
   }
 
   const checks: QualityCheck[] = [check("generated_post_schema", true)];
+  try {
+    assertPublicPostSafe(parsedPost.data);
+    checks.push(check("public_post_privacy", true));
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    checks.push(check("public_post_privacy", false, [
+      "공개 원고에 학생·보호자 식별 정보나 연락처를 포함할 수 없습니다.",
+    ]));
+    return finish(checks, ["FORMAT_INVALID"]);
+  }
+
   const blockingReasons: BlockingReason[] = [];
   const evidenceCatalogResult = validateEvidenceCatalog(input.evidenceItems);
   checks.push(evidenceCatalogResult.check);
@@ -345,6 +375,10 @@ export function validateGeneratedPost(
   if (!citationCheck.passed) {
     blockingReasons.push("FORMAT_INVALID");
   }
+
+  const questionProblems = inspectEditorialQuestions(parsedPost.data);
+  checks.push(check("open_question", questionProblems.length === 0, questionProblems));
+  if (questionProblems.length) blockingReasons.push("FORMAT_INVALID");
 
   const contentLengthCheck = checkContentLengths(parsedPost.data);
   checks.push(contentLengthCheck);

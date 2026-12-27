@@ -16,6 +16,12 @@ import {
 } from "../../contracts";
 import { GenerationProviderError } from "../generation";
 import {
+  REVIEW_INSTRUCTIONS, SEMANTIC_EVALUATOR_PROMPT_VERSION,
+  assertArticleDocumentsSafeForModel, assertEvidenceSafeForModel, assertNoSensitiveIdentity,
+  assertPromptWithinModelTokenLimit, assertPublicPostSafe, redactSensitiveContactDetails,
+} from "../../prompts";
+import { editorialBriefSchema } from "../../contracts/editorial";
+import {
   estimateModelCost,
   parseModelUsage,
 } from "../generation/generation-support";
@@ -25,7 +31,41 @@ import type {
   PostGenerationSemanticEvaluator,
 } from "./run-post-generation";
 
-export const SEMANTIC_EVALUATOR_PROMPT_VERSION = "semantic-evaluator-v1";
+export { SEMANTIC_EVALUATOR_PROMPT_VERSION, REVIEW_INSTRUCTIONS };
+
+export function buildSemanticReviewPrompt(
+  input: Parameters<PostGenerationSemanticEvaluator["evaluate"]>[0],
+) {
+  const post = generatedPostSchema.parse(input.post);
+  assertPublicPostSafe(post);
+  assertEvidenceSafeForModel(input.evidenceItems);
+  const documents = (input.articleDocuments ?? []).map((doc) => articleModelDocumentSchema.parse(doc));
+  const byId = new Map(documents.map((doc) => [doc.evidenceId, doc]));
+  const refs = input.evidenceItems.map((item) => {
+    const doc = byId.get(item.evidenceId);
+    if (!doc || redactSensitiveContactDetails(item.title) !== redactSensitiveContactDetails(doc.title) ||
+        redactSensitiveContactDetails(item.sourceName) !== redactSensitiveContactDetails(doc.sourceName)) {
+      throw new TypeError("의미 검증 근거와 원문이 일치하지 않습니다.");
+    }
+    return { ...item, articleId: doc.articleId, sourceId: doc.sourceId, sourceName: doc.sourceName, title: doc.title };
+  });
+  if (refs.length !== documents.length) throw new TypeError("의미 검증 원문 누락");
+  assertArticleDocumentsSafeForModel(documents, refs);
+  const prompt = JSON.stringify({
+    post, editorialBrief: editorialBriefSchema.optional().parse(input.editorialBrief),
+    evidence: input.evidenceItems,
+    articleDocuments: documents.map(({ documentId, evidenceId, sourceName, title, publishedAt, contentText }) =>
+      ({ documentId, evidenceId, sourceName, title, publishedAt, contentText })),
+  }, (key, value) => {
+    if (typeof value !== "string" || ![
+      "sourceName", "title", "passage", "locator", "contentText", "newFact", "benefit", "tradeoff", "question",
+    ].includes(key)) return value;
+    assertNoSensitiveIdentity(value);
+    return redactSensitiveContactDetails(value);
+  });
+  assertPromptWithinModelTokenLimit(REVIEW_INSTRUCTIONS + "\n" + prompt);
+  return prompt;
+}
 
 export interface AiSdkSemanticEvaluatorOptions {
   model: LanguageModel;
@@ -51,13 +91,7 @@ export class AiSdkSemanticEvaluator
   async evaluate(
     input: Parameters<PostGenerationSemanticEvaluator["evaluate"]>[0],
   ): Promise<PostGenerationSemanticEvaluationResult> {
-    generatedPostSchema.parse(input.post);
-    const articleDocuments = (input.articleDocuments ?? []).map((document) =>
-      articleModelDocumentSchema.parse(document),
-    );
-    if (articleDocuments.length === 0) {
-      throw new GenerationProviderError("INVALID_GENERATION_INPUT");
-    }
+    const prompt = buildSemanticReviewPrompt(input);
     const now = this.#options.now ?? (() => new Date());
     const startedAt = now();
     const timeoutSignal = AbortSignal.timeout(input.timeoutMs);
@@ -101,20 +135,8 @@ export class AiSdkSemanticEvaluator
     try {
       const result = await generateText({
         model: this.#options.model,
-        instructions:
-          "제공된 근거와 게시물의 의미 일치만 심사하세요. 외부 지식을 추가하지 말고, 근거 없는 주장·모순·인과 과장·홍보 표현을 보수적으로 표시하세요.",
-        prompt: JSON.stringify({
-          post: input.post,
-          evidence: input.evidenceItems,
-          articleDocuments: articleDocuments.map((document) => ({
-            documentId: document.documentId,
-            evidenceId: document.evidenceId,
-            sourceName: document.sourceName,
-            title: document.title,
-            publishedAt: document.publishedAt,
-            contentText: document.contentText,
-          })),
-        }),
+        instructions: REVIEW_INSTRUCTIONS,
+        prompt,
         output: Output.object({ schema: semanticReviewSchema }),
         maxOutputTokens: input.maxOutputTokens,
         maxRetries: 0,

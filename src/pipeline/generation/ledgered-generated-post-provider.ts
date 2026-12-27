@@ -179,7 +179,7 @@ export function createGenerationRequestFingerprint(input: {
   return createHash("sha256")
     .update(
       stableJson({
-        version: "generated-post-ledger-v2-fulltext",
+        version: "generated-post-ledger-v3-editorial",
         runId: input.runId,
         scoreOutputReference: input.scoreOutputReference,
         routeAttempt: input.routeAttempt,
@@ -198,6 +198,7 @@ export function createGenerationRequestFingerprint(input: {
           rightsBasisUrl: document.rightsBasisUrl,
           termsReviewedAt: document.termsReviewedAt,
         })),
+        editorialBrief: input.request.editorialBrief ?? null,
         revisionReasons: input.request.revisionReasons ?? null,
         maxOutputTokens: input.request.maxOutputTokens,
       }),

@@ -98,6 +98,15 @@ describe("결정론적 의미 품질 게이트", () => {
     );
   });
 
+  it("발행 주체가 다른 배경 자료도 사건의 효과를 입증하는 독립 출처가 아니다", () => {
+    const post = semanticPostFixture();
+    const evidenceItems = semanticEvidenceFixture();
+    evidenceItems[1].sourceRole = "supporting";
+    post.claims[0].text = "AI 활용으로 학습 효과가 향상될 것으로 예상된다.";
+    const { qualityResult } = runSemanticQualityGate({ post, evidenceItems });
+    expect(qualityResult.blockingReasons).toContain("CAUSAL_OVERREACH");
+  });
+
   it("같은 문장의 무관한 두 번째 claim 근거로 단일출처 인과 주장을 희석하지 못한다", () => {
     const post = semanticPostFixture();
     post.oneLineSummary.text =
@@ -191,6 +200,88 @@ describe("결정론적 의미 품질 게이트", () => {
     expect(result.qualityResult.blockingReasons).not.toContain(
       "UNSUPPORTED_CLAIM",
     );
+  });
+
+  it.each(["주장", "한 줄 요약", "본문"])(
+    "%s의 조사 수치를 해당 수치가 없는 원문에도 직접 귀속하면 차단한다",
+    (target) => {
+      const post = semanticPostFixture();
+      const evidenceItems = semanticEvidenceFixture();
+      evidenceItems[0].passage = "참여율은 30퍼센트로 조사됐다.";
+      post.claims[1].evidenceRefs.push({ evidenceId: "evidence-2", support: "direct" });
+      const surface = target === "주장" ? post.claims[1]
+        : target === "한 줄 요약" ? post.oneLineSummary : post.body[0].sentences[0];
+      if (target === "한 줄 요약") post.oneLineSummary.claimIds.push("claim-1");
+      surface.text = "참여율은 30%로 조사됐다.";
+
+      const result = runSemanticQualityGate({ post, evidenceItems });
+      expect(result.qualityResult.blockingReasons).toContain("UNSUPPORTED_CLAIM");
+      expect(result.semanticReview.findings).toContainEqual(
+        expect.objectContaining({ evidenceIds: ["evidence-2"] }),
+      );
+    },
+  );
+
+  it("하나의 주장 안에서 서로 다른 원문의 날짜와 수치를 합칠 수 없다", () => {
+    const post = semanticPostFixture();
+    const evidenceItems = semanticEvidenceFixture();
+    evidenceItems[0].passage = "2026년 8월에 조사가 이뤄졌다.";
+    evidenceItems[1].passage = "13일에 참여율 30%를 발표했다.";
+    post.claims[1].evidenceRefs.push({ evidenceId: "evidence-2", support: "direct" });
+    post.claims[1].text = "2026년 8월 13일에 참여율 30%를 발표했다.";
+
+    const { qualityResult } = runSemanticQualityGate({ post, evidenceItems });
+    expect(qualityResult.blockingReasons).toContain("UNSUPPORTED_CLAIM");
+  });
+
+  it("공개 문장에서도 여러 주장의 근거를 합쳐 새 날짜를 만들 수 없다", () => {
+    const post = semanticPostFixture();
+    const evidenceItems = semanticEvidenceFixture();
+    evidenceItems[0].passage = "2026년 8월 조사를 계획했다.";
+    evidenceItems[1].passage = "13일 자료를 공개했다.";
+    post.claims[1].text = evidenceItems[0].passage;
+    post.claims[2].text = evidenceItems[1].passage;
+    const sentence = post.body[0].sentences[0];
+    sentence.claimIds.push("claim-2");
+    sentence.text = "2026년 8월 13일 자료를 공개했다.";
+
+    const { qualityResult } = runSemanticQualityGate({ post, evidenceItems });
+    expect(qualityResult.blockingReasons).toContain("UNSUPPORTED_CLAIM");
+
+    sentence.claimIds = ["claim-1"];
+    sentence.text = post.claims[1].text;
+    post.body[1].sentences[0].text = post.claims[2].text;
+    expect(runSemanticQualityGate({ post, evidenceItems }).qualityResult.passed).toBe(true);
+  });
+
+  it("보충 맥락은 직접 근거에 없는 수치를 채우지 않으며 같은 수치를 반복할 필요도 없다", () => {
+    const post = semanticPostFixture();
+    const evidenceItems = semanticEvidenceFixture();
+    post.claims[0].text = "조사 참여율은 30%였다.";
+    post.oneLineSummary.text = "조사 참여율은 30퍼센트였습니다.";
+    evidenceItems[1].passage = "조사 참여율은 30%였다.";
+    expect(runSemanticQualityGate({ post, evidenceItems }).qualityResult.blockingReasons)
+      .toContain("UNSUPPORTED_CLAIM");
+
+    evidenceItems[0].passage = "조사 참여율은 30%였다.";
+    evidenceItems[1].passage = "별도 연구는 참여하지 않은 학교도 다뤘다.";
+    expect(runSemanticQualityGate({ post, evidenceItems }).qualityResult.passed).toBe(true);
+    post.claims[0].evidenceRefs[1].support = "direct";
+    evidenceItems[1].passage = "참여율 30퍼센트를 확인했다.";
+    expect(runSemanticQualityGate({ post, evidenceItems }).qualityResult.passed).toBe(true);
+  });
+
+  it("맥락에만 연결된 수치는 배경 설명에 쓸 수 있지만 사건 직접 근거로는 쓸 수 없다", () => {
+    const post = semanticPostFixture();
+    const evidenceItems = semanticEvidenceFixture();
+    evidenceItems[0].passage = "작년 조사에는 학교 7곳이 참여했다.";
+    post.claims[1].evidenceRefs[0].support = "context";
+    post.claims[1].text = "작년 조사에는 학교 7곳이 참여했다.";
+    post.body[0].sentences[0].text = "작년 조사에는 학교 7곳이 참여했어요.";
+    expect(runSemanticQualityGate({ post, evidenceItems }).qualityResult.blockingReasons)
+      .toContain("UNSUPPORTED_CLAIM");
+    post.claims[1].kind = "context";
+    expect(runSemanticQualityGate({ post, evidenceItems }).qualityResult.passed).toBe(true);
   });
 
   it("계약과 현재 ID에 맞는 외부 evaluator finding을 병합한다", () => {

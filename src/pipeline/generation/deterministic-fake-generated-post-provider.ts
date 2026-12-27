@@ -104,6 +104,8 @@ function structuredCloneRequest(
   return {
     ...request,
     evidenceItems: structuredClone(request.evidenceItems),
+    articleDocuments: structuredClone(request.articleDocuments),
+    editorialBrief: structuredClone(request.editorialBrief),
     revisionReasons: request.revisionReasons
       ? [...request.revisionReasons]
       : request.revisionReasons,

@@ -31,48 +31,28 @@ describe("최대 7일 발행 간격", () => {
     });
   });
 
-  it("최초 실행과 명시적 전환일은 7일 후보를 평가한다", () => {
+  it("최초 실행에는 직전 7일을 비교한다", () => {
     expect(
       decidePublicationCadence({ runDate: "2026-08-14", latestPublicationDateKst: null }),
     ).toMatchObject({ forceBestCandidate: true, reason: "bootstrap" });
-    expect(
-      decidePublicationCadence({
-        runDate: "2026-08-14",
-        latestPublicationDateKst: "2026-08-13",
-        forceBootstrap: true,
-      }),
-    ).toMatchObject({ forceBestCandidate: true, reason: "bootstrap" });
   });
-});
 
-describe("daily_force 모드", () => {
-  it("발행 다음날이라도 7일 후보를 강제 선택 모드로 보낸다", () => {
-    expect(
-      decidePublicationCadence({
-        runDate: "2026-08-14",
-        latestPublicationDateKst: "2026-08-13",
-        mode: "daily_force",
-      }),
-    ).toMatchObject({
+  it("이전 환경의 일시 강제 모드나 초기화 날짜로 마감 기준을 앞당기지 않는다", () => {
+    const legacy = {
+      runDate: "2026-08-14", latestPublicationDateKst: "2026-08-13",
+      mode: "daily_force", forceBootstrap: true,
+    };
+    expect(decidePublicationCadence(legacy)).toMatchObject({
       daysSinceLastPublication: 1,
-      forceBestCandidate: true,
-      candidateWindowDays: 7,
-      reason: "daily_force",
+      forceBestCandidate: false,
+      candidateWindowDays: 1,
+      reason: "quality_first",
     });
   });
 
-  it("최초 실행에서도 daily_force 사유로 강제 선택 모드를 유지한다", () => {
-    expect(
-      decidePublicationCadence({
-        runDate: "2026-08-14",
-        latestPublicationDateKst: null,
-        mode: "daily_force",
-      }),
-    ).toMatchObject({
-      daysSinceLastPublication: null,
-      forceBestCandidate: true,
-      candidateWindowDays: 7,
-      reason: "daily_force",
-    });
+  it("이미 발행한 날에는 마감으로 오인하지 않는다", () => {
+    expect(decidePublicationCadence({
+      runDate: "2026-08-14", latestPublicationDateKst: "2026-08-14",
+    })).toMatchObject({ daysSinceLastPublication: 0, forceBestCandidate: false, reason: "already_published" });
   });
 });

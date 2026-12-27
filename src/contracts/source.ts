@@ -66,7 +66,12 @@ export const sourceRegistryEntrySchema = z
       });
     }
 
-    if (source.collectionType === "html") {
+    // Policy Briefing discontinued RSS. Only this reviewed public index may
+    // use the dedicated HTML adapter, never an arbitrary configurable page.
+    if (source.collectionType === "html" && !(source.sourceId === "kmcc-releases" &&
+        source.feedUrl === "https://m.korea.kr/briefing/pressReleaseList.do?repCode=C00005" &&
+        source.siteUrl === "https://m.korea.kr/" && source.sourceRole === "primary" &&
+        source.publisherGroupId === "kmcc" && source.originType === "primary_document")) {
       context.addIssue({
         code: "custom",
         path: ["collectionType"],
