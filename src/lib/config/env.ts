@@ -57,20 +57,11 @@ const environmentSchema = z
     AUTOMATION_MODE: z
       .enum(["disabled", "dry_run", "live"])
       .default("disabled"),
+    FULL_TEXT_RETENTION_ENABLED: z.enum(["false", "true"]).default("false"),
     GEMINI_FREE_TIER_DATA_USE_ACKNOWLEDGED: z
       .enum(["true", "false"])
       .default("false"),
     CRON_SECRET: z.string().min(16).optional(),
-    /**
-     * "daily_force" is a deliberately temporary override: publish the best
-     * candidate in the 7-day rolling window every run instead of waiting
-     * for the normal 7-day gap. It still keeps the baseline topic
-     * relevance floor (TOPIC_SELECTION_THRESHOLDS) -- it is not a content
-     * quality bypass, only a publish-cadence bypass.
-     */
-    PUBLICATION_CADENCE_MODE: z
-      .enum(["quality_gated", "daily_force"])
-      .default("quality_gated"),
   })
   .strict()
   .superRefine((environment, context) => {
@@ -230,9 +221,9 @@ export function parseEnvironment(
     LLM_ENABLED: input.LLM_ENABLED,
     LLM_PROVIDER: input.LLM_PROVIDER,
     AUTOMATION_MODE: input.AUTOMATION_MODE,
+    FULL_TEXT_RETENTION_ENABLED: input.FULL_TEXT_RETENTION_ENABLED,
     GEMINI_FREE_TIER_DATA_USE_ACKNOWLEDGED:
       input.GEMINI_FREE_TIER_DATA_USE_ACKNOWLEDGED,
     CRON_SECRET: input.CRON_SECRET,
-    PUBLICATION_CADENCE_MODE: input.PUBLICATION_CADENCE_MODE,
   });
 }

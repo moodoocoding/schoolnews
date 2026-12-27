@@ -20,12 +20,31 @@ afterEach(() => {
 });
 
 describe("Supabase private 원문 RPC 전송", () => {
+  it("승인 목록은 읽기 전용으로 통신 장애를 한 번 재시도한다", async () => {
+    const { request, source } = setup();
+    request.mockResolvedValueOnce(new Response("private", { status: 503 }))
+      .mockResolvedValueOnce(Response.json(["opennet-columns"]));
+    await expect(source.rpc("get_approved_domestic_sources", {}))
+      .resolves.toEqual({ data: ["opennet-columns"], error: null });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("원문 상태 조회는 일시 장애만 한 번 재시도하고 실행권 실패 시 멈춘다", async () => {
+    const { request, source } = setup();
+    request.mockResolvedValueOnce(new Response("private", { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ code: "P0001", message: "LEASE_EXPIRED" }, { status: 500 }));
+    await expect(source.rpc("get_collected_full_text_availability", { p_article_ids: ["article-1"] }))
+      .resolves.toEqual({ data: null, error: { code: "STATE_AMBIGUOUS" } });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[1][1]?.body).toEqual(request.mock.calls[0][1]?.body);
+  });
+
   it("SDK가 status 0으로 반환한 통신 오류도 새 제한 시간으로 조회를 다시 한다", async () => {
     const { request, source } = setup();
     const timeout = vi.spyOn(AbortSignal, "timeout");
     request.mockRejectedValueOnce(new TypeError("fetch failed"))
       .mockResolvedValueOnce(Response.json([{ articleId: "article-1" }]));
-    await expect(source.rpc("get_selected_article_full_texts", { p_evidence_ids: ["evidence-1"] }))
+    await expect(source.rpc("get_current_selected_article_full_texts", { p_evidence_ids: ["evidence-1"] }))
       .resolves.toEqual({ data: [{ articleId: "article-1" }], error: null });
     expect(request).toHaveBeenCalledTimes(2);
     expect(timeout.mock.calls).toEqual([[15_000], [15_000]]);
@@ -38,7 +57,7 @@ describe("Supabase private 원문 RPC 전송", () => {
     const { request, source } = setup();
     request.mockRejectedValueOnce(new DOMException("private", "TimeoutError"))
       .mockResolvedValueOnce(new Response("private", { status: 502 }));
-    await expect(source.rpc("get_selected_article_full_texts", {}))
+    await expect(source.rpc("get_current_selected_article_full_texts", {}))
       .resolves.toEqual({ data: null, error: { code: "STATE_AMBIGUOUS" } });
     expect(request).toHaveBeenCalledTimes(2);
   });
@@ -46,8 +65,20 @@ describe("Supabase private 원문 RPC 전송", () => {
   it("인증 오류는 권한 판정에 필요한 코드만 반환한다", async () => {
     const { request, source } = setup();
     request.mockResolvedValueOnce(Response.json({ message: "private" }, { status: 401 }));
-    await expect(source.rpc("get_selected_article_full_texts", {}))
+    await expect(source.rpc("get_current_selected_article_full_texts", {}))
       .resolves.toEqual({ data: null, error: { code: "401" } });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["FULL_TEXT_PERMISSION_REQUIRED", "FULL_TEXT_PERMISSION_REQUIRED"],
+    ["INVALID_FULL_TEXT_PAYLOAD", "INVALID_FULL_TEXT_PAYLOAD"],
+    ["LEASE_EXPIRED", "P0001"],
+    ["private failure detail", "P0001"],
+  ])("022의 명시적 저장 거절(%s)은 응답 유실과 구분한다", async (message, code) => {
+    const { request, source } = setup();
+    request.mockResolvedValueOnce(Response.json({ code: "P0001", message, details: "private" }, { status: 400 }));
+    await expect(source.rpc("persist_article_full_texts", {})).resolves.toEqual({ data: null, error: { code } });
     expect(request).toHaveBeenCalledTimes(1);
   });
 

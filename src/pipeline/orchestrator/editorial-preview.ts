@@ -16,7 +16,7 @@ import {
 import { canonicalizeArticleUrl, sha256 } from "../normalize/article-normalizer";
 import { buildGeneratedPostPrompt, GENERATED_POST_SYSTEM_PROMPT, MAX_MODEL_EVENT_DOCUMENTS, MAX_MODEL_SUPPORTING_DOCUMENTS } from "../../prompts";
 import { getEditorialWindowKst } from "./editorial-source-date";
-import { decidePublicationCadence } from "./publication-cadence";
+import { decidePublicationCadence, DEADLINE_PUBLICATION_SCORE, IMMEDIATE_PUBLICATION_SCORE } from "./publication-cadence";
 
 type Reference = { evidence: EvidenceItem; document: ArticleModelDocument };
 
@@ -253,8 +253,8 @@ export function previewEditorialSelection(
       continue;
     }
     const total = editorialTotal(proposal);
-    if (total < 70 || (!cadence.forceBestCandidate && total < 85)) {
-      skips.add(total < 70 ? "BELOW_MINIMUM" : "NOT_IMMEDIATE");
+    if (total < DEADLINE_PUBLICATION_SCORE || (!cadence.forceBestCandidate && total < IMMEDIATE_PUBLICATION_SCORE)) {
+      skips.add(total < DEADLINE_PUBLICATION_SCORE ? "BELOW_MINIMUM" : "NOT_IMMEDIATE");
       continue;
     }
     if (evidenceIds.some((id) => byId.get(id)?.eventId !== eventId)) {

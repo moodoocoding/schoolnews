@@ -401,7 +401,9 @@ export async function runPostGeneration(
           usage = recordFailedModelCall(usage, null);
         }
       }
-      if (errorAudits.length === 0) usage = recordFailedModelCall(usage, null);
+      if (errorAudits.length === 0 && providerErrorCode(error) !== "INVALID_GENERATION_INPUT") {
+        usage = recordFailedModelCall(usage, null);
+      }
       attempts.push({
         attemptNumber,
         purpose: attemptNumber === 1 ? "draft" : "revision",
@@ -564,7 +566,7 @@ export async function runPostGeneration(
             usage = recordFailedModelCall(usage, null);
           }
         }
-        if (errorAudits.length === 0)
+        if (errorAudits.length === 0 && providerErrorCode(error) !== "INVALID_GENERATION_INPUT")
           usage = recordFailedModelCall(usage, null);
         attempts.push({
           attemptNumber,

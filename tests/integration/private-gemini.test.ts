@@ -30,6 +30,41 @@ const request = (connection: ReturnType<typeof privateGemini>, backup = false) =
 });
 
 describe("비공개 SDK 연결", () => {
+  it("전송 직전 한 번만 선점하고 선점 실패 시 전송하지 않는다", async () => {
+    const runDate = new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Seoul"}).format(new Date());
+    const send = vi.fn(async () => response());
+    const reserve = vi.fn(async () => { expect(send).not.toHaveBeenCalled(); });
+    const connection = privateGemini("test", send, 4, {runDate,reserve});
+    expect(reserve).not.toHaveBeenCalled();
+    await request(connection);
+    await request(connection);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    const loser = privateGemini("test", send, 4, {runDate,reserve:async () => {throw new Error("EEXIST");}});
+    await expect(request(loser)).rejects.toThrow();
+    expect(loser.calls).toHaveLength(0);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("예약한 한국 날짜가 지나면 실제 요청은 전송하지 않는다", async () => {
+    const send = vi.fn(async () => response());
+    const connection = privateGemini("test", send, 4, { runDate:"2020-01-01" });
+    await expect(request(connection)).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    expect(connection.calls).toHaveLength(0);
+  });
+  it("자동 보류를 바꾸지 않는 시험 원고는 같은 후보·같은 원문·완료된 심사 한 건에만 허용한다", () => {
+    const runId = crypto.randomUUID();
+    const results = ["a","b"].map(sourceId => ({ sourceId, status: "verified", sha256:sourceId.repeat(64) }));
+    const parent = {runDate:"2026-12-27",runId,results,published:false,databaseWrites:0,
+      reason:"NO_ELIGIBLE_TOPIC",status:"withheld", candidateCount:1,approvedInputsOnly:true,unpriced:false,
+      modelCalls:1,carried:[],compared:[{eventId:"pair",total:null}],
+      calls:[{model:"test",status:200,completed:true,inputTokens:100,outputTokens:20}],
+      usage:{modelCalls:1,inputTokens:100,outputTokens:20,estimatedCostUsd:0.02,hasUnpricedCalls:false}};
+    const check = (changes: object) => checkManuscriptParent({...parent,...changes},parent.runDate,runId,results,"pair");
+    expect(check({})).toEqual(parent.usage);
+    for (const changes of [{candidateCount:2},{carried:[{}]},{compared:[{eventId:"other",total:null}]},
+      {results:[results[0],{...results[1],sha256:"c".repeat(64)}]}, {usage:{...parent.usage,hasUnpricedCalls:true}},
+      {calls:[{...parent.calls[0],completed:false}]},{reason:"SOURCE_UNAVAILABLE"}]) expect(() => check(changes)).toThrow();
+  });
   it("실패한 실행과 날짜·출처가 같은 경우만 수동 요청을 허용하고 기존 미상량은 남긴다", () => {
     const runId = crypto.randomUUID();
     const results = ["a","b"].map((sourceId) => ({ sourceId, status: "verified", sha256:sourceId.repeat(64) }));

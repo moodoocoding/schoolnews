@@ -7,14 +7,17 @@ import {
   evidenceItemSchema,
   identifierSchema,
   publicationDateKstSchema,
+  sha256Schema,
   type ArticleModelDocument,
   type EvidenceItem,
 } from "../contracts";
 import type { CollectedArticleFullText } from "../pipeline/collectors/full-text-collector";
 
 export const SUPABASE_ARTICLE_FULL_TEXT_RPC_NAMES = [
+  "get_approved_domestic_sources",
+  "get_collected_full_text_availability",
   "persist_article_full_texts",
-  "get_selected_article_full_texts",
+  "get_current_selected_article_full_texts",
   "purge_expired_article_full_texts",
 ] as const;
 export type SupabaseArticleFullTextRpcName =
@@ -32,6 +35,8 @@ export interface SupabaseArticleFullTextRpcDataSource {
   ): Promise<SupabaseArticleFullTextRpcResult>;
 }
 
+const approvedDomesticIds = z.array(z.enum(["kmcc-releases", "opennet-columns"])).max(2);
+
 const permissionSchema = z
   .object({
     accessReviewedAt: z.string().datetime({ offset: true }),
@@ -47,11 +52,20 @@ const collectedFullTextBaseSchema = z.object({
     finalUrl: z.string().url().startsWith("https://"),
     bodyText: z.string().min(1_000).max(100_000),
     bodySha256: z.string().regex(/^[a-f0-9]{64}$/),
-    responseBytes: z.number().int().min(1).max(500_000),
+    responseBytes: z.number().int().min(1).max(600_000),
     collectedAt: z.string().datetime({ offset: true }),
     retentionUntil: z.string().datetime({ offset: true }),
     permission: permissionSchema,
-  }).strict();
+  }).strict().refine(({ sourceId, canonicalUrl, finalUrl, responseBytes }) => {
+    if (sourceId === "opennet-columns") {
+      return canonicalUrl === finalUrl && /^https:\/\/www\.opennet\.or\.kr\/[1-9][0-9]{0,9}$/u.test(canonicalUrl);
+    }
+    if (responseBytes > 500_000) return false;
+    return sourceId !== "kmcc-releases" || (
+      canonicalUrl === finalUrl &&
+      /^https:\/\/m\.korea\.kr\/briefing\/pressReleaseView\.do\?newsId=[0-9]{9}$/u.test(canonicalUrl)
+    );
+  });
 
 const collectedFullTextSchema = collectedFullTextBaseSchema
   .refine((value) => Date.parse(value.retentionUntil) > Date.parse(value.collectedAt))
@@ -61,22 +75,9 @@ const collectedFullTextSchema = collectedFullTextBaseSchema
       value.bodySha256,
   );
 
-const storedFullTextSchema = collectedFullTextBaseSchema
-  .pick({
-    articleId: true,
-    sourceId: true,
-    canonicalUrl: true,
-    bodyText: true,
-    bodySha256: true,
-    collectedAt: true,
-    retentionUntil: true,
-    finalUrl: true,
-    responseBytes: true,
-    permission: true,
-  })
-  .strict();
+const storedFullTextSchema = collectedFullTextBaseSchema;
 
-const persistInputSchema = z
+const collectAuthoritySchema = z
   .object({
     runDate: publicationDateKstSchema,
     runId: identifierSchema,
@@ -84,9 +85,26 @@ const persistInputSchema = z
     fence: z.number().int().min(1),
     expectedRevision: z.number().int().min(0),
     collectOutputReference: z.string().trim().min(1).max(500),
+  })
+  .strict();
+
+const availabilityInputSchema = collectAuthoritySchema.extend({
+  articleIds: z.array(identifierSchema).min(1).max(20),
+});
+const availabilityRowsSchema = z.array(z.discriminatedUnion("status", [
+  z.object({
+    articleId: identifierSchema,
+    status: z.literal("stored"),
+    bodySha256: sha256Schema,
+    bodyCharacters: z.number().int().min(1_000).max(100_000),
+  }).strict(),
+  z.object({ articleId: identifierSchema, status: z.enum(["missing", "blocked"]) }).strict(),
+])).min(1).max(20);
+
+const persistInputSchema = collectAuthoritySchema
+  .extend({
     fullTexts: z.array(collectedFullTextSchema).min(1).max(20),
   })
-  .strict()
   .superRefine((input, context) => {
     const ids = input.fullTexts.map((item) => item.articleId);
     if (new Set(ids).size !== ids.length) {
@@ -180,7 +198,7 @@ export function buildArticleModelDocuments(input: {
 }
 
 export class SupabaseArticleFullTextError extends Error {
-  constructor(readonly code: "INVALID_INPUT" | "PERMISSION_DENIED" | "STATE_AMBIGUOUS") {
+  constructor(readonly code: "INVALID_INPUT" | "PERMISSION_DENIED" | "WRITE_REJECTED" | "STATE_AMBIGUOUS") {
     super(code);
     this.name = "SupabaseArticleFullTextError";
   }
@@ -193,6 +211,39 @@ function exactIds(left: readonly string[], right: readonly string[]): boolean {
 
 export class SupabaseArticleFullTextRepository {
   constructor(private readonly dataSource: SupabaseArticleFullTextRpcDataSource) {}
+
+  async getApprovedDomesticSources(): Promise<string[]> {
+    const result = await this.#rpc("get_approved_domestic_sources", {});
+    const ids = approvedDomesticIds.safeParse(result);
+    if (!ids.success || new Set(ids.data).size !== ids.data.length) {
+      throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
+    }
+    return ids.data;
+  }
+
+  /** Score stage only. An unavailable or incomplete read never authorizes a new fetch. */
+  async getAvailability(
+    input: z.input<typeof availabilityInputSchema>,
+  ): Promise<z.infer<typeof availabilityRowsSchema>> {
+    const parsed = availabilityInputSchema.safeParse(input);
+    if (!parsed.success || new Set(parsed.data.articleIds).size !== parsed.data.articleIds.length) {
+      throw new SupabaseArticleFullTextError("INVALID_INPUT");
+    }
+    const result = await this.#rpc("get_collected_full_text_availability", {
+      p_run_date: parsed.data.runDate,
+      p_run_id: parsed.data.runId,
+      p_lease_token: parsed.data.leaseToken,
+      p_fence: parsed.data.fence,
+      p_expected_revision: parsed.data.expectedRevision,
+      p_collect_output_reference: parsed.data.collectOutputReference,
+      p_article_ids: parsed.data.articleIds,
+    });
+    const rows = availabilityRowsSchema.safeParse(result);
+    if (!rows.success || !exactIds(rows.data.map((item) => item.articleId), parsed.data.articleIds)) {
+      throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
+    }
+    return rows.data;
+  }
 
   async persist(input: PersistArticleFullTextsInput): Promise<{
     createdCount: number;
@@ -236,7 +287,7 @@ export class SupabaseArticleFullTextRepository {
     ) {
       throw new SupabaseArticleFullTextError("INVALID_INPUT");
     }
-    const result = await this.#rpc("get_selected_article_full_texts", {
+    const result = await this.#rpc("get_current_selected_article_full_texts", {
       p_run_date: parsed.data.runDate,
       p_run_id: parsed.data.runId,
       p_lease_token: parsed.data.leaseToken,
@@ -293,8 +344,12 @@ export class SupabaseArticleFullTextRepository {
       throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
     }
     if (result.error) {
-      if (["401", "403", "42501"].includes(result.error.code ?? "")) {
+      if (["401", "403", "42501", "FULL_TEXT_PERMISSION_REQUIRED"].includes(result.error.code ?? "")) {
         throw new SupabaseArticleFullTextError("PERMISSION_DENIED");
+      }
+      if (name === "persist_article_full_texts") {
+        if (result.error.code === "INVALID_FULL_TEXT_PAYLOAD") throw new SupabaseArticleFullTextError("INVALID_INPUT");
+        if (result.error.code === "P0001") throw new SupabaseArticleFullTextError("WRITE_REJECTED");
       }
       throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
     }

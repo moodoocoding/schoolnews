@@ -9,6 +9,8 @@ describe("환경 변수 계약", () => {
     expect(environment.SITE_URL).toBe("http://localhost:3000");
     expect(environment.DATASTORE_PROVIDER).toBe("memory");
     expect(environment.AUTOMATION_MODE).toBe("disabled");
+    expect(environment.FULL_TEXT_RETENTION_ENABLED).toBe("false");
+    expect(() => parseEnvironment({ FULL_TEXT_RETENTION_ENABLED: "yes" })).toThrow();
     expect(environment.FIRESTORE_DATABASE_ID).toBe("(default)");
   });
 

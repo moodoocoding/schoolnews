@@ -5,7 +5,7 @@ import type {
 import { validateArticleSources } from "../retrieval";
 import type { TopicSignals } from "./topic-score";
 
-export const TOPIC_SIGNAL_VERSION = "topic-signals-v4";
+export const TOPIC_SIGNAL_VERSION = "topic-signals-v5";
 
 interface WeightedKeyword {
   phrase: string;
@@ -67,6 +67,9 @@ export const TOPIC_KEYWORD_TAXONOMY = {
     { phrase: "휴머노이드", weight: 0.75 },
     { phrase: "알고리즘", weight: 0.6 },
     { phrase: "플랫폼", weight: 0.55 },
+    { phrase: "소셜미디어", weight: 0.55 },
+    { phrase: "소셜 미디어", weight: 0.55 },
+    { phrase: "SNS", weight: 0.55 },
     { phrase: "가상현실", weight: 0.65 },
     { phrase: "증강현실", weight: 0.65 },
     { phrase: "메타버스", weight: 0.6 },

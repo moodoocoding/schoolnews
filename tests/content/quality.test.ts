@@ -207,6 +207,34 @@ describe("생성 게시물 1차 품질 게이트", () => {
     expect(result.blockingReasons).toContain("INSUFFICIENT_INDEPENDENT_SOURCES");
   });
 
+  it.each(["주장 분류", "근거 역할"] as const)("첫 문단에 사건을 직접 확인하는 사실 주장이 필요하다: %s", (field) => {
+    const post = validGeneratedPost();
+    if (field === "주장 분류") post.claims[1].kind = "context";
+    else post.claims[1].evidenceRefs[0].support = "context";
+    const result = validateGeneratedPost({
+      post, evidenceItems: validEvidenceItems(), evidencePolicy: "primary_plus_independent",
+    });
+    expect(result.blockingReasons).toContain("UNSUPPORTED_CLAIM");
+    expect(result.checks.find((check) => check.type === "evidence_links")?.reasons.join())
+      .toContain("첫 문단");
+  });
+
+  it.each(["primary_plus_independent", "two_independent_sources"] as const)(
+    "두 번째 출처가 요약과 해석에만 직접 연결되면 독립 근거가 아니다: %s",
+    (evidencePolicy) => {
+      const post = validGeneratedPost();
+      const evidenceItems = validEvidenceItems();
+      if (evidencePolicy === "two_independent_sources") evidenceItems[0].sourceRole = "independent";
+      post.claims[0].evidenceRefs[1].support = "direct";
+      post.claims[2].evidenceRefs[0].support = "context";
+      post.claims[3].evidenceRefs[0].support = "direct";
+      const validate = () => validateGeneratedPost({ post, evidenceItems, evidencePolicy });
+      expect(validate().blockingReasons).toEqual(["INSUFFICIENT_INDEPENDENT_SOURCES"]);
+      post.claims[2].evidenceRefs[0].support = "direct";
+      expect(validate().passed).toBe(true);
+    },
+  );
+
   it("독립 출처 두 건 정책에서 별도의 배경 자료는 사건 근거가 아니다", () => {
     const evidenceItems = validEvidenceItems();
     const input = {
@@ -216,6 +244,19 @@ describe("생성 게시물 1차 품질 게이트", () => {
     expect(validateGeneratedPost(input).passed).toBe(true);
     evidenceItems[0].sourceRole = "supporting";
     expect(validateGeneratedPost(input).blockingReasons).toContain("INSUFFICIENT_INDEPENDENT_SOURCES");
+  });
+
+  it("기술과 교육을 언급해도 정답을 유도하거나 수업 지시로 끝내면 보류한다", () => {
+    const post = validGeneratedPost();
+    const validate = () => validateGeneratedPost({
+      post, evidenceItems: validEvidenceItems(), evidencePolicy: "primary_plus_independent",
+    });
+    post.questions = ["학생은 AI의 정답을 따라야 하지 않을까요？"];
+    expect(validate().checks.find((item) => item.type === "open_question")?.passed).toBe(false);
+    post.questions = ["자동 판정의 기준은 누가 정하고, 언제 바꿀 수 있을까요?"];
+    expect(validate().passed).toBe(true);
+    post.body[2].sentences[1].text += " 다음 수업에서 이 도구를 반드시 활용해 보세요.";
+    expect(validate().blockingReasons).toEqual(["FORMAT_INVALID"]);
   });
 
   it.each(["publisherGroupId", "provenanceGroupKey", "sourceId", "articleId", "url"] as const)(

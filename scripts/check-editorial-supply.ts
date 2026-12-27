@@ -13,7 +13,6 @@ async function check() {
   if (projectUrl !== "https://vrjuvozmnaufzvrzzbnd.supabase.co" || !secretKey) {
     throw new Error("INVALID_SUPPLY_CONFIGURATION");
   }
-  if (FULL_TEXT_SOURCE_POLICIES.size !== 0) throw new Error("APPROVED_TEXT_ADAPTER_REQUIRED");
   const repository = new SupabaseEditorialMaterialsRepository(
     createSupabaseEditorialMaterialsRpcDataSource({ projectUrl, secretKey }),
   );
@@ -24,7 +23,7 @@ async function check() {
   const report = await replayEditorialFortnight({
     through, history: { latestPublicationDateKst: null, coveredEventIds: new Set(), recentPosts: [] },
     options: {
-      model: null,
+      model: null, policies: new Map(),
       modelId: "disabled", budget: PRODUCTION_GENERATION_BUDGET,
     },
     read: async (runDate) => {
@@ -34,7 +33,9 @@ async function check() {
     },
   });
   console.log(JSON.stringify({
-    mode: "discovery_only", approvedSources: FULL_TEXT_SOURCE_POLICIES.size, ...report,
+    // This 033 replay has no original documents and does not check production grants.
+    mode: "discovery_only", configuredReaders: [...FULL_TEXT_SOURCE_POLICIES.keys()],
+    databaseApprovals: "not_checked", originalDocuments: "not_available_from_033", ...report,
   }, null, 2));
   if (report.days.some((day) => day.status === "failed")) process.exitCode = 1;
 }

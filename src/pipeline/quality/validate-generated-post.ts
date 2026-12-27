@@ -11,9 +11,10 @@ import {
   type TopicCandidate,
 } from "../../contracts";
 import { assertPublicPostSafe } from "../../prompts/prompt-data-safety";
+import { inspectEditorialQuestions } from "./editorial-questions";
 import { hasIndependentEventPair } from "./event-evidence";
 
-export const GENERATED_POST_QUALITY_VERSION = "generated-post-quality-v4";
+export const GENERATED_POST_QUALITY_VERSION = "generated-post-quality-v5";
 
 const CONTENT_LIMITS = {
   title: 36,
@@ -161,6 +162,18 @@ function checkEvidenceLinks(
     reasons.push("배경 자료는 맥락이나 해석에만 연결하고 사건의 직접 근거로 쓸 수 없습니다.");
     blockingReasons.push("UNSUPPORTED_CLAIM");
   }
+  const openingClaims = new Set(post.body[0].sentences.flatMap((s) => s.claimIds));
+  const opensWithEvidence = post.claims.some((claim) =>
+    openingClaims.has(claim.claimId) && claim.kind === "fact" &&
+    claim.evidenceRefs.some(({ evidenceId, support }) => {
+      const evidence = catalog.get(evidenceId);
+      return support === "direct" && evidence && evidence.sourceRole !== "supporting";
+    }),
+  );
+  if (!opensWithEvidence) {
+    reasons.push("첫 문단에는 사건 원문으로 직접 확인한 변화가 사실 주장으로 연결되어야 합니다.");
+    blockingReasons.push("UNSUPPORTED_CLAIM");
+  }
 
   const claimedSet = new Set(claimEvidenceIds);
   const usedSet = new Set(post.usedEvidenceIds);
@@ -261,12 +274,18 @@ function checkSourceIndependence(
   let passed = false;
   let reason = "";
 
-  if (policy === "primary_plus_independent") {
-    passed = hasIndependentEventPair(usedEvidence, policy);
-    reason = "서로 다른 원출처의 공식 1차 자료와 독립 기관·연구·보도가 필요합니다.";
-  } else if (policy === "two_independent_sources") {
-    passed = hasIndependentEventPair(usedEvidence, policy);
-    reason = "소유·원출처가 서로 다른 독립 사건 근거가 2개 이상 필요합니다.";
+  if (policy === "primary_plus_independent" || policy === "two_independent_sources") {
+    // Listing a second source in a summary or interpretation cannot establish
+    // independent coverage of the event described in the body.
+    const bodyClaims = new Set(post.body.flatMap((p) => p.sentences.flatMap((s) => s.claimIds)));
+    const directIds = new Set(post.claims
+      .filter((claim) => bodyClaims.has(claim.claimId) && claim.kind !== "interpretation")
+      .flatMap((claim) => claim.evidenceRefs.filter((ref) => ref.support === "direct"))
+      .map((ref) => ref.evidenceId));
+    passed = hasIndependentEventPair(usedEvidence.filter((item) => directIds.has(item.evidenceId)), policy);
+    reason = policy === "primary_plus_independent"
+      ? "본문의 사실·맥락에 공식 1차 자료와 별도 원출처의 취재·연구를 각각 직접 연결해야 합니다."
+      : "본문의 사실·맥락에 소유·원출처가 서로 다른 독립 사건 근거를 두 건 이상 직접 연결해야 합니다.";
   } else if (policy === "authoritative_single_source") {
     // Only the explicit legacy policy can authorize a single source.
     const hasOnlyDirectFactClaims = post.claims.every(
@@ -356,6 +375,10 @@ export function validateGeneratedPost(
   if (!citationCheck.passed) {
     blockingReasons.push("FORMAT_INVALID");
   }
+
+  const questionProblems = inspectEditorialQuestions(parsedPost.data);
+  checks.push(check("open_question", questionProblems.length === 0, questionProblems));
+  if (questionProblems.length) blockingReasons.push("FORMAT_INVALID");
 
   const contentLengthCheck = checkContentLengths(parsedPost.data);
   checks.push(contentLengthCheck);

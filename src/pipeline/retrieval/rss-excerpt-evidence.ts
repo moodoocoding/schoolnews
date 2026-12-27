@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isRollingId } from "../collectors/rolling-policy";
 
 import {
   evidenceItemSchema,
@@ -101,16 +102,20 @@ function createEvidenceFromValidatedPair(
     return null;
   }
 
-  const passage = sanitizeRssExcerpt(excerpt);
+  const direct = isRollingId(pair.source.sourceId);
+  // This is an exact paragraph from a reviewed body, not a feed description.
+  // NFKC changes certain Korean punctuation and would break digest checks.
+  const passage = direct ? excerpt : sanitizeRssExcerpt(excerpt);
+  if (direct && (passage.length > 800 || /[<>\r\n]/u.test(passage))) return null;
   if (graphemeLength(passage) < RSS_EXCERPT_MIN_GRAPHEMES) {
     return null;
   }
 
   const locator =
-    pair.source.collectionType === "api"
+    direct ? "이용 조건을 확인한 본문 단락" : pair.source.collectionType === "api"
       ? NEWS_SEARCH_EXCERPT_LOCATOR
       : RSS_EXCERPT_LOCATOR;
-  const namespace = pair.source.collectionType === "api" ? "search" : "rss";
+  const namespace = direct ? "body" : pair.source.collectionType === "api" ? "search" : "rss";
   const passageHash = sha256(passage);
   const identityHash = sha256(
     `${pair.article.articleId}\n${locator}\n${passageHash}`,

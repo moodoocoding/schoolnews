@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { identifierSchema, isoTimestampSchema } from "../../contracts";
+import { ROLLING_IDS, rollingPolicy } from "./rolling-policy";
 
 export const FULL_TEXT_COLLECTOR_USER_AGENT =
   "AI-Education-Today-FullText-Collector/0.1 (+educational-news-curation)";
@@ -46,7 +47,7 @@ export const fullTextSourcePolicySchema = z
     // The reviewed WordPress page includes inline styles (~530 kB of HTML).
     // No other host receives the larger response allowance.
     if (policy.maxResponseBytes > 500_000 && !(
-      policy.sourceId === "opennet-analysis" && policy.allowedOrigins.length === 1 &&
+      ["opennet-analysis", "opennet-columns"].includes(policy.sourceId) && policy.allowedOrigins.length === 1 &&
       policy.allowedOrigins[0] === "https://www.opennet.or.kr"
     )) {
       context.addIssue({
@@ -67,9 +68,14 @@ export const fullTextSourcePolicySchema = z
 export type FullTextSourcePolicy = z.infer<typeof fullTextSourcePolicySchema>;
 
 /**
- * Deliberately empty by default. A publisher may be added only in a forward
- * change that records the reviewed terms/permission URL. Discovery adapters
- * never inherit full-text permission implicitly.
+ * Per-document conditions are mandatory. The two rolling readers also check
+ * the current article's rights mark, scope and byline on each acquisition.
+ * Their entries cannot be reused by generic RSS or Naver collectors.
  */
 export const FULL_TEXT_SOURCE_POLICIES: ReadonlyMap<string, FullTextSourcePolicy> =
-  new Map();
+  new Map(ROLLING_IDS.map((id) => {
+    const policy = fullTextSourcePolicySchema.parse(rollingPolicy(id));
+    Object.freeze(policy.allowedOrigins);
+    Object.freeze(policy.policyReferenceUrls);
+    return [id, Object.freeze(policy)];
+  }));

@@ -6,6 +6,8 @@ import { createConfiguredSupabasePublishedPostRepository } from "../src/db/supab
 import { PRODUCTION_GENERATION_BUDGET } from "../src/lib/ops/configured-supabase-automation";
 import { REVIEWED_DOMESTIC_POLICIES } from "../src/pipeline/collectors/reviewed-domestic";
 import { collectReviewedEdition } from "../src/pipeline/orchestrator/reviewed-domestic-edition";
+import { collectRollingEdition } from "../src/pipeline/orchestrator/rolling-supply";
+import { FULL_TEXT_SOURCE_POLICIES } from "../src/pipeline/collectors/full-text-policy";
 import { prepareEditorialEvents } from "../src/pipeline/orchestrator/editorial-preview";
 import { readEditorialHistory } from "../src/pipeline/orchestrator/editorial-history";
 import { runPrivateEditorialDay, type PrivateEditorOptions } from "../src/lib/ai/private-editor";
@@ -19,12 +21,16 @@ const runId = randomUUID();
 const runDate = getPublicationDateKst(new Date().toISOString());
 const report = { runId, runDate, published: false, databaseWrites: 0 };
 let stage = "config";
+let dailyAttempt = false;
 
 async function main() {
   const args = process.argv.slice(2);
+  const watch = args[0] === "--watch";
+  if (watch) args.shift();
   const proof = args.length === 2 && args[0] === "--private-manuscript";
   const generate = proof || (args.length === 1 && args[0] === "--generate");
   if (!generate && args.length) throw new Error("INVALID_ARGUMENTS");
+  dailyAttempt = generate && !proof;
 
   // No secret DB client, publication RPC or Cron entry point in this command.
   const env = parseEnvironment({
@@ -41,7 +47,9 @@ async function main() {
     throw new Error("INVALID_CONFIGURATION");
   }
   stage = "sources";
-  const { materials, results } = await collectReviewedEdition();
+  const supply = watch ? await collectRollingEdition(runDate) : await collectReviewedEdition();
+  const { materials, results } = supply;
+  const policies = watch ? FULL_TEXT_SOURCE_POLICIES : REVIEWED_DOMESTIC_POLICIES;
   stage = "public_history";
   const repository = createConfiguredSupabasePublishedPostRepository(env);
   const { comparedPosts, ...history } = await readEditorialHistory(repository, materials);
@@ -51,10 +59,11 @@ async function main() {
   );
   for (const id of reviewedEventIds) history.coveredEventIds.add(id);
   const input = { runDate, materials, ...history, latestPublicationDateKst: latestValidatedDateKst, carried };
-  const preflight = prepareEditorialEvents(input, REVIEWED_DOMESTIC_POLICIES);
+  const preflight = prepareEditorialEvents(input, policies);
   const base = { ...report, results, comparedPosts, unfinishedDates, recentPosts: input.recentPosts.length,
+    ...("watch" in supply && { watch: supply.watch, candidateCount: preflight.status === "ready" ? preflight.events.length : 0 }),
     lastPublished: history.latestPublicationDateKst, privateCadenceFrom: latestValidatedDateKst };
-  const sourceFailure = results.some((item) => item.status !== "verified");
+  const sourceFailure = "sourceFailure" in supply ? supply.sourceFailure : results.some((item) => item.status !== "verified");
   if (!generate) {
     console.log(JSON.stringify({ ...base, status: preflight.status, skips: preflight.skips,
       reason: sourceFailure ? "SOURCE_UNAVAILABLE" : preflight.status === "withheld" ? preflight.reason : null,
@@ -69,7 +78,8 @@ async function main() {
     if (sourceFailure || preflight.status !== "ready" || preflight.events.length !== 1 ||
         await readPrivateFile(runDate, "draft")) throw new Error("PROOF_UNAVAILABLE");
     const prior = checkManuscriptParent(await readPrivateFile(runDate, "audit"), runDate, args[1],
-      results.flatMap(({sourceId, sha256}) => sha256 ? [{sourceId, sha256}] : []));
+      results.flatMap(({sourceId, sha256}) => sha256 ? [{sourceId, sha256}] : []),
+      watch ? preflight.events[0].eventId : undefined);
     const prepared = prepareManuscript(preflight.events[0]);
     const { reservation } = prepared;
     if (prior.modelCalls + 1 > PRODUCTION_GENERATION_BUDGET.maxModelCalls ||
@@ -79,9 +89,10 @@ async function main() {
         reservation.costUsd > 0.10 || getPublicationDateKst(new Date().toISOString()) !== runDate) {
       throw new Error("PROOF_LIMIT");
     }
-    const gemini = privateGemini(env.GOOGLE_GENERATIVE_AI_API_KEY!, fetch, 1);
+    const gemini = privateGemini(env.GOOGLE_GENERATIVE_AI_API_KEY!, fetch, 1, { runDate });
     const {modelId, model} = gemini.model();
     const meta = { ...base, modelId, promptVersion: MANUSCRIPT_VERSION, manual: true,
+      ...(watch && { editorialDecision: "NO_ELIGIBLE_TOPIC", eventId: preflight.events[0].eventId }),
       parentId: args[1], prior, reservation, externalReview: false, eligibleForPublication: false };
     stage = "manuscript_reserve";
     await writePrivateRecord(runDate, "manuscript-reservation", meta);
@@ -112,10 +123,24 @@ async function main() {
     if (sourceFailure || zero.missedDeadline) process.exitCode = 1;
     return;
   }
-  stage = "reserve";
-  // A second process must not spend a second daily allowance, even after an ambiguous failure.
-  await writePrivateRecord(runDate, "reservation", base);
-  const gemini = privateGemini(env.GOOGLE_GENERATIVE_AI_API_KEY!);
+  // Reserve only after the entire request passes validation. Never let a losing
+  // process write its zero-call result into the winning process's audit.
+  let reserved = false;
+  let reserveError: unknown;
+  const gemini = privateGemini(env.GOOGLE_GENERATIVE_AI_API_KEY!, fetch, 4, {
+    runDate,
+    reserve: async () => {
+      stage = "reserve";
+      try {
+        await writePrivateRecord(runDate, "reservation", base);
+        reserved = true;
+        stage = "gemini";
+      } catch (error) {
+        reserveError = error;
+        throw error;
+      }
+    },
+  });
   // Bounded local streaming only; the public Cron keeps its original deadline.
   const budget = { ...PRODUCTION_GENERATION_BUDGET, maxCallSeconds: PRIVATE_CALL_SECONDS };
   stage = "gemini";
@@ -128,19 +153,21 @@ async function main() {
     }
   };
   let result = await runPrivateEditorialDay(input, {
-    ...gemini.model(), budget, policies: REVIEWED_DOMESTIC_POLICIES, checkpoint,
+    ...gemini.model(), budget, policies, checkpoint,
   });
+  if (reserveError) throw reserveError;
   let rejectedEvidenceIds: string[] | undefined;
   if (result.status === "withheld" && result.reason === "EDITOR_CALL_FAILED" && gemini.canRetryEditor()) {
     // The next model may reuse an approved proposal without making its own editor call.
     rejectedEvidenceIds = result.evidenceIds;
     result = await runPrivateEditorialDay(input, {
-      ...gemini.model(true), policies: REVIEWED_DOMESTIC_POLICIES, checkpoint,
+      ...gemini.model(true), policies, checkpoint,
       budget: { ...budget, maxModelCalls: budget.maxModelCalls - 1 },
     });
   }
   const audit = {
     ...base, status: result.status, modelId: result.modelId, promptVersion: result.promptVersion,
+    compared: result.compared,
     usage: { ...result.usage, modelCalls: gemini.calls.length }, calls: gemini.calls, skips: result.skips,
     missedDeadline: result.missedDeadline, evidenceIds: result.evidenceIds, rejectedEvidenceIds,
     modelCalls: gemini.calls.length, unpriced: result.usage.hasUnpricedCalls,
@@ -166,12 +193,25 @@ async function main() {
   } else if (result.reason !== "NO_ELIGIBLE_TOPIC" || result.missedDeadline) process.exitCode = 1;
   const saved = result.status === "withheld" && result.reason === "NO_ELIGIBLE_TOPIC"
     ? { ...audit, carried: result.carried } : audit;
-  await writePrivateRecord(runDate, "audit", saved);
-  console.log(JSON.stringify(audit));
+  const kind = reserved ? "audit" : result.status === "withheld" && result.reason === "NO_ELIGIBLE_TOPIC"
+    ? "hold" : `${runId}.failure` as const;
+  await writePrivateRecord(runDate, kind, saved);
+  console.log(JSON.stringify({ ...audit, compared: result.compared.map(({ eventId, total }) => ({ eventId, total })) }));
 }
 
-main().catch((error) => {
-  const reason = error?.code === "EEXIST" ? "ALREADY_RESERVED" : "PRIVATE_DRAFT_FAILED";
-  console.error(JSON.stringify({ ...report, stage, reason }));
+main().catch(async (error) => {
+  const reason = error?.code === "EEXIST" && (stage === "reserve" || stage === "manuscript_reserve")
+    ? "ALREADY_RESERVED" : "PRIVATE_DRAFT_FAILED";
   process.exitCode = 1;
+  const failure = { ...report, stage, reason, status: "failed" };
+  console.error(JSON.stringify(failure));
+  // Diagnostics and manual proofs never modify the daily result. A failed
+  // generation attempt must stay visible even when it failed before reservation.
+  if (!dailyAttempt || reason === "ALREADY_RESERVED") return;
+  try {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await writePrivateRecord(runDate, `${runId}.failure`, failure);
+  } catch {
+    console.error(JSON.stringify({ ...report, stage, reason: "FAILURE_RECORD_UNAVAILABLE" }));
+  }
 });

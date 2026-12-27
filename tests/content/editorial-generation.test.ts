@@ -85,7 +85,7 @@ describe("편집 후보의 생성 입력", () => {
     };
     for (const input of [draft, revision]) {
       const { audit } = await sdk.generate(input);
-      expect(audit.promptVersion).toBe("generated-post-v10-editorial-fulltext");
+      expect(audit.promptVersion).toBe("generated-post-v11-education-link");
       const messages = model.doGenerateCalls.at(-1)!.prompt;
       const rules = messages.find((m) => m.role === "system")?.content;
       expect(rules).toContain("같은 행사");
@@ -93,6 +93,9 @@ describe("편집 후보의 생성 입력", () => {
       expect(rules).toContain("시행");
       expect(rules).toContain("passageAnchor");
       expect(rules).toContain("evidenceRefs");
+      expect(rules).toContain("독립된 두 사건 원문은 본문의 사실·맥락에 각각 직접 연결");
+      expect(rules).toContain("교사나 학생의 어떤 선택");
+      expect(rules).toContain("기술을 빼도 같은 결론");
       const data = messages.find((m) => m.role === "user")?.content;
       expect(data).toMatchObject([{ type: "text", text: buildGeneratedPostPrompt(input) }]);
     }

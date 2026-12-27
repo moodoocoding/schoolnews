@@ -2,6 +2,7 @@ import "server-only";
 import { createGoogle } from "@ai-sdk/google";
 import { defaultSettingsMiddleware, wrapLanguageModel, type LanguageModelMiddleware } from "ai";
 import { GEMINI_FREE_MODEL_CHAIN } from "./gemini-factory";
+import { getPublicationDateKst } from "../../contracts";
 
 // Keep the endpoint fixed and never include prompt bodies, responses or request headers in diagnostics.
 type Call = {
@@ -60,8 +61,12 @@ function receive(call: Call, start: number): LanguageModelMiddleware {
 
 export const PRIVATE_CALL_SECONDS = 120;
 
-export function privateGemini(apiKey: string, send: typeof fetch = fetch, limit: 1 | 4 = 4) {
+type Session = { runDate: string; reserve?: () => Promise<void> };
+export function privateGemini(apiKey: string, send: typeof fetch = fetch, limit: 1 | 4 = 4, session?: Session) {
   const calls: Call[] = [];
+  const today = () => getPublicationDateKst(new Date().toISOString());
+  const runDate = session?.runDate ?? today();
+  let reservation: Promise<void> | undefined;
   function model(fallback = false) {
     const modelId = GEMINI_FREE_MODEL_CHAIN[fallback ? 1 : 0];
     // A model instance is reused for editor, writer and reviewer. Scope
@@ -97,6 +102,10 @@ export function privateGemini(apiKey: string, send: typeof fetch = fetch, limit:
             ":streamGenerateContent?alt=sse" || init?.method !== "POST" || calls.length >= limit) {
           throw new Error("REQUEST_BLOCKED");
         }
+        if (today() !== runDate) throw new Error("DATE_CHANGED");
+        if (session?.reserve) await (reservation ??= session.reserve());
+        // The date, signal or physical allowance may have changed during the exclusive write.
+        if (today() !== runDate || calls.length >= limit || init.signal?.aborted) throw new Error("REQUEST_BLOCKED");
         calls.push(request);
         const response = await send(url, { ...init, redirect: "error" });
         request.headersMs = Date.now() - start;

@@ -72,14 +72,14 @@ describe("M5 결정론적 오늘의 주제 선정", () => {
     base.evidenceItems[1].locator = "뉴스 검색 API 요약";
     expect(id("2026-08-14")).toBeUndefined();
   });
-  it("즉시 모드는 기본 적격 후보라도 높은 82점 기준 전에는 보류한다", () => {
+  it("즉시 모드는 85점 이상인 적격 후보만 선택한다", () => {
     const base = materials([primarySource, independentSource]);
     const deadline = selectDailyTopic({ ...base, publicationMode: "deadline" });
     expect(deadline.status).toBe("selected");
     if (deadline.status !== "selected") return;
     const immediate = selectDailyTopic({ ...base, publicationMode: "immediate" });
     expect(immediate.status).toBe(
-      deadline.candidate.score.total >= 82 && deadline.candidate.score.socialMeaning >= 6
+      deadline.candidate.score.total >= 85
         ? "selected"
         : "none",
     );

@@ -56,7 +56,7 @@ const policies = {
 export const REVIEWED_DOMESTIC_POLICIES: ReadonlyMap<string, FullTextSourcePolicy> =
   new Map(Object.entries(policies));
 
-const clean = (text: string) => text.normalize("NFC").replace(/\s+/gu, " ").trim();
+export const clean = (text: string) => text.normalize("NFC").replace(/\s+/gu, " ").trim();
 const hidden = '[hidden], [aria-hidden="true" i]';
 
 function checkPage($: CheerioAPI, url: string) {
@@ -88,7 +88,7 @@ function checkPage($: CheerioAPI, url: string) {
   }
 }
 
-function requireVisible($: CheerioAPI, selector: string) {
+export function requireVisible($: CheerioAPI, selector: string) {
   const node = $(selector);
   const scope = node.parents().addBack().add(node.find("*"));
   if (node.length !== 1 || scope.is(hidden) || scope.toArray().some((el) =>
@@ -98,19 +98,21 @@ function requireVisible($: CheerioAPI, selector: string) {
   return node;
 }
 
-function parseBriefing($: CheerioAPI) {
+export function parseBriefing($: CheerioAPI, expected: {
+  title: string; canonical: string; publishedAt: string; lineCount?: number;
+} = { ...kmcc, lineCount: 26 }) {
   // The published JSON-LD contains trailing JS comments, not strictly valid JSON.
   const ld = $('script[type="application/ld+json"]');
   if (ld.length !== 1 || ld.text().match(/"datePublished"\s*:/g)?.length !== 1 ||
-      !/"datePublished"\s*:\s*"2026-12-22T15:40:00\+09:00"/.test(ld.text()) ||
+      ld.text().match(/"datePublished"\s*:\s*"([^"]+)"/u)?.[1] !== expected.publishedAt ||
       !/"author"\s*:\s*\{[^}]*"name"\s*:\s*"방송미디어통신위원회"/u.test(ld.text())) {
     throw new FullTextCollectionError("INVALID_ARTICLE_METADATA");
   }
-  checkPage($, kmcc.canonical);
+  checkPage($, expected.canonical);
   const body = $(".article_body .view_cont");
   if (body.length !== 1 || body.attr("data-title") !== "방송미디어통신위원회" ||
-      clean($(".article_head > h1").text()) !== kmcc.title ||
-      clean($(".article_head .info").text()) !== "2026.12.22 방송미디어통신위원회") {
+      clean($(".article_head > h1").text()) !== expected.title ||
+      clean($(".article_head .info").text()) !== expected.publishedAt.slice(0, 10).replaceAll("-", ".") + " 방송미디어통신위원회") {
     throw new FullTextCollectionError("INVALID_ARTICLE_METADATA");
   }
   const mark = requireVisible($, ".article_body .view_cont .kogl .type");
@@ -136,12 +138,14 @@ function parseBriefing($: CheerioAPI) {
       if (line) lines.push(line);
     } else if (!$(node).is("br")) throw new FullTextCollectionError("ARTICLE_BODY_NOT_FOUND");
   }
-  if (lines[0] !== kmcc.title || lines.length !== 26) throw new FullTextCollectionError("ARTICLE_BODY_NOT_FOUND");
+  if (lines[0] !== expected.title || (expected.lineCount !== undefined && lines.length !== expected.lineCount)) {
+    throw new FullTextCollectionError("ARTICLE_BODY_NOT_FOUND");
+  }
   return lines.join("\n");
 }
 
-function parseAnalysis($: CheerioAPI) {
-  checkPage($, opennet.url);
+export function reviewedAnalysisBody($: CheerioAPI, url: string) {
+  checkPage($, url);
   const footer = requireVisible($, "footer");
   if (!clean(footer.text()).endsWith(
     "별도 표시가 없는 한 오픈넷에 게시된 내용은 출처와 저자 표시만 정확히 하시면 자유롭게 이용하실 수 있습니다.")) {
@@ -149,7 +153,11 @@ function parseAnalysis($: CheerioAPI) {
   }
   // The CMS inserts empty, aria-hidden spacers. Never exempt a text-bearing block.
   $(".et_pb_post_content > div.wp-block-spacer:empty").remove();
-  const body = requireVisible($, ".et_pb_post_content");
+  return requireVisible($, ".et_pb_post_content");
+}
+
+function parseAnalysis($: CheerioAPI) {
+  const body = reviewedAnalysisBody($, opennet.url);
   const paragraphs = body.children("p.wp-block-paragraph");
   const lines = paragraphs.toArray().map(el => clean($(el).text()));
   if (clean($("h1.entry-title").text()) !== opennet.title ||

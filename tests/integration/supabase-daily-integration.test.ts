@@ -38,7 +38,12 @@ import {
   type SupabasePipelineWorkspaceStoredArtifact,
   type SupabasePublishInput,
   type SupabaseTopicPersistenceInput,
+  type StoredArticleFullText,
+  buildArticleModelDocuments,
+  SupabaseArticleFullTextError,
 } from "../../src/repositories";
+import type { DailyTextAcquisition } from "../../src/pipeline/orchestrator/daily-full-text";
+import { FullTextCollectionError } from "../../src/pipeline/collectors/full-text-collector";
 
 const primarySource = RSS_SOURCE_REGISTRY[0];
 const independentSource: SourceRegistryEntry = sourceRegistryEntrySchema.parse({
@@ -622,6 +627,218 @@ function setup(sources: readonly SourceRegistryEntry[]) {
     },
   };
 }
+
+function withOriginals(sources: SourceRegistryEntry[] = [primarySource, independentSource]) {
+  const fake = setup(sources);
+  const saved = new Map<string, StoredArticleFullText>();
+  const collect = vi.fn<DailyTextAcquisition["collect"]>(async (article) => {
+    const bodyText = [article.excerpt, article.sourceId, "비공개 원문 마커가 있는 독립 문서입니다. ".repeat(54)].join(" ").trim();
+    return {
+      articleId: article.articleId, sourceId: article.sourceId, bodyText,
+      canonicalUrl: article.canonicalUrl, finalUrl: article.canonicalUrl,
+      bodySha256: createHash("sha256").update(bodyText).digest("hex"),
+      responseBytes: Buffer.byteLength(bodyText),
+      collectedAt: new Date(Date.now() - 60_000).toISOString(),
+      retentionUntil: new Date(Date.now() + 3_600_000).toISOString(),
+      permission: { fullTextUseAllowed: true, accessReviewedAt: "2026-08-10T12:00:00Z",
+        policyReferenceUrls: ["https://example.org/right"] },
+    };
+  });
+  const getAvailability = vi.fn<DailyTextAcquisition["repository"]["getAvailability"]>(async ({ articleIds }) =>
+    articleIds.map((articleId) => {
+      const text = saved.get(articleId);
+      return text ? { articleId, status: "stored", bodySha256: text.bodySha256, bodyCharacters: text.bodyText.length }
+        : { articleId, status: "missing" };
+    }));
+  const persist = vi.fn<DailyTextAcquisition["repository"]["persist"]>(async ({ fullTexts }) => {
+    for (const text of fullTexts) {
+      saved.set(text.articleId, { ...text, permission: {
+        ...text.permission, policyReferenceUrls: [...text.permission.policyReferenceUrls],
+      } });
+    }
+    return { createdCount: fullTexts.length, articleIds: fullTexts.map((text) => text.articleId) };
+  });
+  const assessment = vi.fn();
+  fake.options.onAssessment = assessment;
+  fake.options.sleep = async () => {};
+  fake.options.approvedSourceIds = new Set(sources.map((source) => source.sourceId));
+  fake.options.fullTextAcquisition = {
+    configurationId: "local-originals-v1", repository: { getAvailability, persist }, collect,
+  };
+  fake.options.generation!.articleFullText = {
+    getSelected: async ({ articleIds }) => articleIds.map((id) => saved.get(id)!),
+  };
+  fake.options.generation!.buildArticleDocuments = buildArticleModelDocuments;
+  return { fake, saved, collect, getAvailability, persist, assessment };
+}
+
+describe("승인 원문 수집과 작성의 연결", () => {
+  it("작성 중 원문 승인이 철회되면 심사 모델로 전송하지 않는다", async () => {
+    const { fake } = withOriginals();
+    const texts = fake.options.generation!.articleFullText!;
+    const original = texts.getSelected;
+    texts.getSelected = async input => {
+      if (fake.provider.calls.length) throw new SupabaseArticleFullTextError("PERMISSION_DENIED");
+      return original(input);
+    };
+    const result = await runSupabaseDailyPipeline(fake.options);
+    expect(result).toMatchObject({ journal: { run: { usage: { modelCalls: 1, hasUnpricedCalls: false } } } });
+    expect(fake.provider.calls).toHaveLength(1);
+    expect(fake.semanticCalls).toBe(0);
+    expect(fake.ledger.prepareInputs).toHaveLength(1);
+    expect(fake.publishInputs).toHaveLength(0);
+  });
+
+  it.each([true, false])("승인 원문 공급 장애로 한 쌍도 확보할 수 없으면 정상 보류로 기록하지 않는다 (검색만 성공: %s)", async (searchOnly) => {
+    const { fake } = withOriginals();
+    if (searchOnly) fake.options.approvedSourceIds = new Set([independentSource.sourceId]);
+    fake.options.collectSource = async source => source.sourceId === primarySource.sourceId ? outcomeFor(source) : {
+      sourceId: source.sourceId, status:"failed", startedAt:"2026-08-13T00:00:00Z", finishedAt:"2026-08-13T00:00:01Z",
+      items:[], issues:[{code:"SOURCE_UNAVAILABLE", message:"통신 장애", retryable:true,itemIndex:null}],
+    };
+    const result = await runSupabaseDailyPipeline(fake.options);
+    expect(result).toMatchObject({journal:{terminalReason:"SOURCE_UNAVAILABLE"}});
+    expect(fake.provider.calls).toHaveLength(0);
+    expect(fake.publishInputs).toHaveLength(0);
+  });
+  it.each([true, false])("저장된 본문과 현재 허용 본문이 다르면 모델 호출 전에 막는다: reused=%s", async reused => {
+    const { fake, persist, assessment } = withOriginals();
+    const isCurrent = vi.fn(async () => false);
+    fake.options.fullTextAcquisition!.isCurrent = isCurrent;
+    if (reused) {
+      const save = persist.getMockImplementation()!;
+      persist.mockImplementationOnce(async input => {
+        await save(input);
+        throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
+      });
+    }
+    await runSupabaseDailyPipeline(fake.options);
+    expect(isCurrent).toHaveBeenCalled();
+    if (reused) expect(assessment).toHaveBeenCalledWith(expect.objectContaining({reason:"ORIGINALS_BLOCKED"}));
+    expect(fake.provider.calls).toHaveLength(0);
+    expect(fake.ledger.prepareInputs).toHaveLength(0);
+    expect(fake.publishInputs).toHaveLength(0);
+  });
+  it.each([true, false])("발행 후 이력이 바뀌어도 정확한 영수증으로만 중단된 실행을 복구한다: %s", async (hasReceipt) => {
+    const { fake, collect } = withOriginals();
+    const { options } = fake;
+    let current = Date.parse("2026-08-13T00:00:00Z");
+    options.now = () => new Date(current);
+    options.leaseDurationMs = 280_000;
+    const save = options.store.checkpoint.bind(options.store);
+    const checkpoint = vi.spyOn(options.store, "checkpoint").mockImplementation(async (input) => {
+      if (input.journal.run.steps.at(-1)?.status === "succeeded") throw new Error("checkpoint offline");
+      return save(input);
+    });
+    await expect(runSupabaseDailyPipeline(options)).rejects.toMatchObject({ code: "STORE_UNAVAILABLE" });
+    checkpoint.mockRestore();
+    current += 280_001;
+    const recovered = await runSupabaseDailyPipeline({
+      ...options,
+      previousPostTitles: [fake.publishInputs[0].post.title],
+      latestPublicationDateKst: options.runDate,
+      publishReceipt: hasReceipt ? options.publishReceipt : { get: async () => null },
+    });
+    expect(recovered).toMatchObject({ status: "executed", journal: {
+      run: { status: hasReceipt ? "succeeded" : "blocked" },
+      terminalReason: hasReceipt ? null : "PUBLISH_TIMEOUT_AMBIGUOUS",
+    } });
+    expect(fake.publishInputs).toHaveLength(1);
+    expect(fake.provider.calls).toHaveLength(1);
+    expect(collect).toHaveBeenCalledTimes(2);
+  });
+
+  it("원문을 비공개 저장하고 모델 입력·검증·발행을 한 번만 수행한다", async () => {
+    const { fake, collect, persist, assessment } = withOriginals();
+    const result = await runSupabaseDailyPipeline(fake.options);
+    expect(result).toMatchObject({ status: "executed", journal: { run: {status: "succeeded"} } });
+    expect(collect).toHaveBeenCalledTimes(2);
+    expect(persist).toHaveBeenCalledTimes(1);
+    const call = persist.mock.calls[0][0];
+    expect(call.collectOutputReference).toBe(fake.contentPersistence.collectInputs[0].artifact.outputReference);
+    expect(call.expectedRevision).toBe(fake.contentPersistence.topicInputs[0].expectedRevision);
+    expect(assessment).toHaveBeenCalledWith(expect.objectContaining({ reason: "READY", fetched: 2, reused: 0 }));
+    expect(fake.provider.calls[0].articleDocuments?.map((doc) => doc.contentHash).sort())
+      .toEqual(call.fullTexts.map((text) => text.bodySha256).sort());
+    expect(JSON.stringify([result, fake.contentPersistence.collectInputs, fake.contentPersistence.topicInputs,
+      fake.publishInputs, assessment.mock.calls])).not.toContain("비공개 원문 마커");
+    expect((await runSupabaseDailyPipeline(fake.options)).status).toBe("already_terminal");
+    expect(fake.publishInputs).toHaveLength(1);
+    expect(fake.ledger.prepareInputs).toHaveLength(2);
+  });
+
+  it("저장 응답을 잃어도 조회로 복구하며 다시 수집하거나 저장하지 않는다", async () => {
+    const { fake, persist, collect, getAvailability, assessment } = withOriginals();
+    const save = persist.getMockImplementation()!;
+    persist.mockImplementationOnce(async (input) => {
+      await save(input);
+      throw new SupabaseArticleFullTextError("STATE_AMBIGUOUS");
+    });
+    await runSupabaseDailyPipeline(fake.options);
+    expect(getAvailability).toHaveBeenCalledTimes(2);
+    expect(collect).toHaveBeenCalledTimes(2);
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(assessment).toHaveBeenLastCalledWith(expect.objectContaining({ reason: "READY", fetched: 0, reused: 2 }));
+    expect(fake.publishInputs).toHaveLength(1);
+  });
+
+  it.each(["no_registry", "omitted_registry", "published", "dry_run", "blocked", "offline", "denied", "mismatch", "duplicate", "oversize"] as const)(
+    "%s 일 때 본문 없이 작성하거나 공개하지 않는다", async (scenario) => {
+      const { fake, collect, getAvailability, persist, assessment } = withOriginals();
+      if (scenario === "no_registry") fake.options.approvedSourceIds = new Set();
+      if (scenario === "omitted_registry") delete fake.options.approvedSourceIds;
+      if (scenario === "published") fake.options.latestPublicationDateKst = fake.options.runDate;
+      if (scenario === "dry_run") fake.options.executionMode = "dry_run";
+      if (scenario === "blocked") getAvailability.mockImplementationOnce(async ({ articleIds }) =>
+        articleIds.map((articleId) => ({ articleId, status: "blocked" })));
+      if (scenario === "offline") getAvailability.mockRejectedValue(new Error("database unavailable"));
+      if (scenario === "denied") persist.mockRejectedValue(new SupabaseArticleFullTextError("PERMISSION_DENIED"));
+      if (scenario === "mismatch") {
+        const original = collect.getMockImplementation()!;
+        collect.mockImplementation(async (article, source, signal) =>
+          original({ ...article, excerpt: "근거와 내용이 다릅니다." }, source, signal));
+      }
+      if (scenario === "duplicate" || scenario === "oversize") {
+        getAvailability.mockImplementation(async ({ articleIds }) =>
+          articleIds.map((articleId, i) => ({
+            articleId, status: "stored", bodyCharacters: scenario === "oversize" ? 17_000 : 1_500,
+            bodySha256: scenario === "duplicate" ? "a".repeat(64) : String(i).repeat(64),
+          })));
+      }
+      const result = await runSupabaseDailyPipeline(fake.options);
+      if (scenario !== "denied" && scenario !== "mismatch") expect(collect).not.toHaveBeenCalled();
+      if (scenario === "denied") expect(persist).toHaveBeenCalledTimes(1);
+      else expect(persist).not.toHaveBeenCalled();
+      if (["published", "dry_run", "no_registry", "omitted_registry"].includes(scenario)) expect(getAvailability).not.toHaveBeenCalled();
+      if (["blocked", "mismatch", "duplicate", "oversize"].includes(scenario))
+        expect(assessment).toHaveBeenCalledWith(expect.objectContaining({ reason: "ORIGINALS_BLOCKED" }));
+      if (["offline", "denied"].includes(scenario)) expect(result).toMatchObject({
+        journal: { terminalReason: "SOURCE_UNAVAILABLE" },
+      });
+      expect(fake.ledger.prepareInputs).toHaveLength(0);
+      expect(fake.publishInputs).toHaveLength(0);
+    },
+  );
+
+  it.each(["discover", "original"])("%s 단계의 한 출처 장애에도 나머지 두 곳의 원문을 사용할 수 있다", async stage => {
+    const backup = sourceRegistryEntrySchema.parse({
+      ...independentSource, sourceId: "other-news", publisherGroupId: "other",
+      provenanceGroupPrefix: "other-report", siteUrl: "https://backup.example.org/",
+    });
+    const { fake, collect, assessment } = withOriginals([primarySource, independentSource, backup]);
+    if (stage === "discover") {
+      fake.options.collectSource = async source => {
+        if (source.sourceId === backup.sourceId) throw new Error("offline");
+        return outcomeFor(source);
+      };
+    } else collect.mockRejectedValueOnce(new FullTextCollectionError("COLLECTION_TIMEOUT"));
+    await runSupabaseDailyPipeline(fake.options);
+    const unavailable = stage === "discover" ? 0 : 1;
+    expect(collect).toHaveBeenCalledTimes(2 + unavailable);
+    expect(fake.publishInputs).toHaveLength(1);
+    expect(assessment).toHaveBeenCalledWith(expect.objectContaining({ reason: "READY", fetched: 2, unavailable }));
+  });
+});
 
 describe("Supabase fake-only 전체 일일 실행", () => {
   it("dry_run은 수집·선정만 영속화하고 모델·발행 의존성을 요구하지 않는다", async () => {

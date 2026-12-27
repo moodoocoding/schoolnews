@@ -13,12 +13,15 @@ import {
   evaluateTopicScoreThresholds,
   scoreTopicSignals,
 } from "../scoring";
+import { hasIndependentEventPair } from "../quality/event-evidence";
+import { commonIssue } from "../retrieval/domestic-issue";
+import { isRollingId } from "../collectors/rolling-policy";
+import { IMMEDIATE_PUBLICATION_SCORE } from "./publication-cadence";
 
-export const DAILY_TOPIC_SELECTION_VERSION = "daily-topic-selection-v4";
+export const DAILY_TOPIC_SELECTION_VERSION = "daily-topic-selection-v6";
 export const RELATED_TITLE_SIMILARITY_THRESHOLD = 0.42;
 export const IMMEDIATE_PUBLICATION_THRESHOLDS = Object.freeze({
-  total: 82,
-  socialMeaning: 6,
+  total: IMMEDIATE_PUBLICATION_SCORE,
 });
 
 const BILINGUAL_TITLE_CONCEPTS = [
@@ -58,6 +61,8 @@ export interface SelectDailyTopicInput {
   previousPostTitles?: readonly string[];
   previousContentFingerprints?: readonly string[];
   publicationMode?: "immediate" | "deadline";
+  /** Private full-text preflight can reject a specific pair without dropping both sources. */
+  pairAllowed?: (left: NormalizedArticle, right: NormalizedArticle) => boolean;
 }
 
 function sha256(value: string): string {
@@ -115,13 +120,12 @@ function jaccardSimilarity(left: Set<string>, right: Set<string>): number {
 function titleSimilarity(left: string, right: string): number {
   const leftBigrams = titleBigrams(left);
   const rightBigrams = titleBigrams(right);
-  const conceptSimilarity = jaccardSimilarity(
-    titleConcepts(left),
-    titleConcepts(right),
-  );
-  if (leftBigrams.size === 0 || rightBigrams.size === 0) {
-    return conceptSimilarity;
-  }
+  if (leftBigrams.size === 0 || rightBigrams.size === 0) return 0;
+  const leftConcepts = titleConcepts(left);
+  const rightConcepts = titleConcepts(right);
+  // A generic word like "AI" alone is not evidence of a common event.
+  const conceptSimilarity = Math.min(leftConcepts.size, rightConcepts.size) >= 2
+    ? jaccardSimilarity(leftConcepts, rightConcepts) : 0;
   const intersection = [...leftBigrams].filter((item) =>
     rightBigrams.has(item),
   ).length;
@@ -144,8 +148,9 @@ function groupRelatedArticles(
     const group = groups.find((candidate) =>
       candidate.every(
         (member) =>
-          titleSimilarity(member.normalizedTitle, article.normalizedTitle) >=
-          RELATED_TITLE_SIMILARITY_THRESHOLD,
+          isRollingId(member.sourceId) || isRollingId(article.sourceId)
+            ? isRollingId(member.sourceId) && isRollingId(article.sourceId) && !!commonIssue(member, article)
+            : titleSimilarity(member.normalizedTitle, article.normalizedTitle) >= RELATED_TITLE_SIMILARITY_THRESHOLD,
       ),
     );
     if (group) group.push(article);
@@ -156,6 +161,18 @@ function groupRelatedArticles(
 
 function uniqueById<T extends { sourceId: string }>(items: readonly T[]): T[] {
   return [...new Map(items.map((item) => [item.sourceId, item])).values()];
+}
+
+function* independentPackets(group: NormalizedArticle[], refs: ReadonlyMap<string, EvidenceItem>,
+  pairAllowed: SelectDailyTopicInput["pairAllowed"]) {
+  for (const [i, left] of group.entries()) {
+    for (let j = i + 1; j < group.length; j++) {
+      const right = group[j];
+      if (isRollingId(left.sourceId) && refs.get(left.articleId)?.passageHash === refs.get(right.articleId)?.passageHash) continue;
+      if (!hasIndependentEventPair([refs.get(left.articleId)!, refs.get(right.articleId)!])) continue;
+      if (!pairAllowed || pairAllowed(left, right)) yield [left, right];
+    }
+  }
 }
 
 function buildCandidate(input: {
@@ -203,28 +220,8 @@ function buildCandidate(input: {
     publisherGroups.size,
     provenanceGroups.size,
   );
-  const hasPrimaryAndIndependent = evidenceItems.some(
-    (primary) =>
-      primary.sourceRole === "primary" &&
-      primary.sourceType === "primary" &&
-      evidenceItems.some(
-        (independent) =>
-          independent.sourceRole === "independent" &&
-          independent.publisherGroupId !== primary.publisherGroupId &&
-          independent.provenanceGroupKey !== primary.provenanceGroupKey,
-      ),
-  );
-  const independentEvidence = evidenceItems.filter(
-    (item) => item.sourceRole === "independent",
-  );
-  const hasTwoIndependentSources = independentEvidence.some(
-    (left, leftIndex) =>
-      independentEvidence.slice(leftIndex + 1).some(
-        (right) =>
-          left.publisherGroupId !== right.publisherGroupId &&
-          left.provenanceGroupKey !== right.provenanceGroupKey,
-      ),
-  );
+  const hasPrimaryAndIndependent = hasIndependentEventPair(evidenceItems, "primary_plus_independent");
+  const hasTwoIndependentSources = hasIndependentEventPair(evidenceItems, "two_independent_sources");
   const evidencePolicy = hasPrimaryAndIndependent
     ? "primary_plus_independent"
     : hasTwoIndependentSources
@@ -268,30 +265,52 @@ function buildCandidate(input: {
 export function selectDailyTopic(
   input: Readonly<SelectDailyTopicInput>,
 ): DailyTopicSelectionResult {
-  const discovery = new Set(input.sources
-    .filter((source) => source.contentUse === "discovery_only")
-    .map((source) => source.sourceId));
-  const groups = groupRelatedArticles(input.articles.filter((item) =>
-    !discovery.has(item.sourceId) && !item.sourceId.startsWith("naver-summary-")));
+  const allowed = new Map(input.sources
+    .filter((source) => source.enabled && source.accessStatus === "allowed" &&
+      source.contentUse === "evidence" && source.locale === "ko-KR" &&
+      ((source.sourceRole === "primary" && source.originType === "primary_document") ||
+        (source.sourceRole === "independent" && (source.originType === "original_reporting" ||
+          (source.sourceType === "research" && source.originType === "primary_document")))))
+    .map((source) => [source.sourceId, source]));
+  const covered = new Set(input.previousContentFingerprints);
+  const refs = new Map<string, EvidenceItem>();
+  const ambiguous = new Set<string>();
+  for (const item of input.evidenceItems) {
+    if (refs.has(item.articleId)) ambiguous.add(item.articleId);
+    refs.set(item.articleId, item);
+  }
+  const groups = groupRelatedArticles(input.articles.filter((article) =>
+    allowed.has(article.sourceId) && !article.sourceId.startsWith("naver-summary-") &&
+    !covered.has(article.contentFingerprint)));
   const runDate = publicationDateKstSchema.optional().parse(input.runDate);
-  const eligible = groups.flatMap((articles) => {
-    const built = buildCandidate({
-      runDate,
-      articles,
-      evidenceItems: input.evidenceItems,
-      sources: input.sources,
-      previousPostTitles: input.previousPostTitles ?? [],
-      previousContentFingerprints: input.previousContentFingerprints ?? [],
-    });
-    return built ? [built] : [];
+  const eligible = groups.flatMap((group) => {
+    // Prefer a complete independent pair over extra, potentially redundant copies.
+    const packets = independentPackets(group.filter((article) => {
+      const ref = refs.get(article.articleId);
+      const source = allowed.get(article.sourceId)!;
+      return !ambiguous.has(article.articleId) && ref?.sourceId === article.sourceId &&
+        ref.sourceRole === source.sourceRole && ref.sourceType === source.sourceType &&
+        ref.publisherGroupId === article.publisherGroupId && ref.provenanceGroupKey === article.provenanceGroupKey &&
+        ref.url === article.canonicalUrl && ref.locator !== "뉴스 검색 API 요약";
+    }), refs, input.pairAllowed);
+    let best: ReturnType<typeof buildCandidate> = null;
+    for (const articles of packets) {
+      const built = buildCandidate({
+        runDate, articles,
+        evidenceItems: articles.map((article) => refs.get(article.articleId)!),
+        sources: articles.map((article) => allowed.get(article.sourceId)!),
+        previousPostTitles: input.previousPostTitles ?? [],
+        previousContentFingerprints: input.previousContentFingerprints ?? [],
+      });
+      if (built && (!best || built.candidate.score.total > best.candidate.score.total)) best = built;
+    }
+    return best ? [best] : [];
   });
   const publishable =
     input.publicationMode === "immediate"
       ? eligible.filter(
           ({ candidate }) =>
-            candidate.score.total >= IMMEDIATE_PUBLICATION_THRESHOLDS.total &&
-            candidate.score.socialMeaning >=
-              IMMEDIATE_PUBLICATION_THRESHOLDS.socialMeaning,
+            candidate.score.total >= IMMEDIATE_PUBLICATION_THRESHOLDS.total,
         )
       : eligible;
   publishable.sort(
