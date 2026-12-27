@@ -12,7 +12,7 @@ create table news_clipping_private.source_full_text_policies (
     and jsonb_array_length(allowed_origins) between 1 and 5
     and not jsonb_path_exists(
       allowed_origins,
-      '$[*] ? (@.type() != "string" || !(@ like_regex "^https://[^/?#]+$" flag "i"))'
+      '$[*] ? (@.type() != "string" || !(@ like_regex "^https://[^/?#]+$") flag "i")'
     )
   ),
   access_reviewed_at timestamptz not null,
@@ -21,7 +21,7 @@ create table news_clipping_private.source_full_text_policies (
     and jsonb_array_length(policy_reference_urls) between 1 and 5
     and not jsonb_path_exists(
       policy_reference_urls,
-      '$[*] ? (@.type() != "string" || !(@ like_regex "^https://" flag "i"))'
+      '$[*] ? (@.type() != "string" || !(@ like_regex "^https://") flag "i")'
     )
   ),
   retention_days integer not null check (retention_days between 1 and 90),

@@ -3,9 +3,14 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const sql = readFileSync(
-  "supabase/migrations/202608130022_private_full_text_ingestion.sql",
+  "supabase/migrations/202612270033_restore_missing_full_text.sql",
   "utf8",
 ).toLowerCase();
+
+const restrictions = readFileSync(
+  "supabase/migrations/202612270037_restrict_full_text_rpcs.sql",
+  "utf8",
+).replace(/--[^\n]*/g, "").replace(/\s+/g, " ").toLowerCase();
 
 const availability = readFileSync(
   "supabase/migrations/202612270035_collected_full_text_availability.sql",
@@ -75,6 +80,38 @@ describe("수집한 기사에 대한 원문 상태 조회 RPC", () => {
 });
 
 describe("private 기사 원문 schema", () => {
+  it("누락 복구는 일부 객체라도 남아 있으면 덮어쓰지 않고 중단한다", () => {
+    const preflight = sql.split("create table news_clipping_private.")[0]!;
+    for (const name of [
+      "source_full_text_policies", "article_full_texts", "persist_article_full_texts",
+      "get_selected_article_full_texts", "purge_expired_article_full_texts",
+    ]) expect(preflight).toContain(name);
+    expect(preflight).toContain("raise exception 'full_text_recovery_requires_absent_objects'");
+    expect(sql).not.toMatch(/\b(?:drop|truncate)\b|schema_migrations|create or replace/i);
+  });
+
+  it("복구본의 실행권과 정리 한도를 NULL로 우회할 수 없다", () => {
+    for (const check of [
+      "run_id is distinct from p_run_id", "lease_token is distinct from p_lease_token",
+      "fence is distinct from p_fence", "journal_revision is distinct from p_expected_revision",
+    ]) expect(sql.split("v_run." + check)).toHaveLength(3);
+    expect(sql).toContain("p_limit is null or p_limit not between 1 and 1000");
+    for (const name of [
+      "get_collected_full_text_availability", "get_current_selected_article_full_texts",
+      "persist_article_full_texts", "get_selected_article_full_texts", "purge_expired_article_full_texts",
+    ]) {
+      const args = name.startsWith("purge_") ? "integer" : "date,text,text,bigint,integer,text,jsonb";
+      expect(restrictions).toContain(`alter function public.${name}(${args}) returns null on null input;`);
+    }
+  });
+
+  it("권한을 재확인하지 않는 구형 조회는 035의 소유자 내부 호출로만 제한한다", () => {
+    expect(sql).not.toContain("grant execute on function public.get_selected_article_full_texts");
+    expect(restrictions).toContain("revoke all on function public.get_selected_article_full_texts(date,text,text,bigint,integer,text,jsonb) from public, anon, authenticated, service_role;");
+    expect(restrictions).toContain("has_function_privilege(wrapper.proowner, helper.oid, 'execute')");
+    expect(restrictions).not.toContain("alter function news_clipping_private.");
+  });
+
   it("출처와 약관 URL 모두 PostgreSQL JSONPath like_regex 식 안에서 대소문자 플래그를 사용한다", () => {
     expect(sql).toContain('!(@ like_regex "^https://[^/?#]+$" flag "i")');
     expect(sql).toContain('!(@ like_regex "^https://" flag "i")');
@@ -105,6 +142,10 @@ describe("private 기사 원문 schema", () => {
     expect(sql).toContain("stale_journal_revision");
     expect(sql).toContain("lease_expired");
     expect(sql).toContain("collect_artifact_required");
+    expect(sql).toContain("and source.enabled");
+    expect(sql).toContain("and source.registry_payload ->> 'accessstatus' = 'allowed'");
+    expect(sql).toContain("and source.registry_payload ->> 'contentuse' = 'evidence'");
+    expect(sql).toContain("for share of source, policy;");
     expect(sql).toContain("full_text_permission_required");
     expect(sql).toContain("jsonb_array_length(p_full_texts) < 1");
     expect(sql).toContain("source_full_text_policies");

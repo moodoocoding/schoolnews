@@ -4,7 +4,7 @@ import { ROLLING_IDS, rollingPolicy } from "../../src/pipeline/collectors/rollin
 import { ROLLING_SOURCES } from "../../src/pipeline/orchestrator/rolling-supply";
 
 const sql = readFileSync("supabase/migrations/202612270036_domestic_text_sources.sql", "utf8");
-const original = readFileSync("supabase/migrations/202608130022_private_full_text_ingestion.sql", "utf8");
+const original = readFileSync("supabase/migrations/202612270033_restore_missing_full_text.sql", "utf8");
 
 describe("국내 자동 원문 수집 DB 정책", () => {
   it("003에서 대조하는 수집원 전체 JSON과 원문 정책 2개는 코드와 일치한다", () => {
